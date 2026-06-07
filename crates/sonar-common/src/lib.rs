@@ -1,37 +1,45 @@
 use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SonarId(u64);
+pub mod query;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OriginId(u64);
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct OriginId(String);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AreaId(u64);
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SonarId {
+    pub origin: OriginId,
+    pub inner: u64
+}
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AreaId {
+    pub origin: OriginId,
+    pub inner: u64
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SonarOpenSubstate {
     Active,
     Inactive,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SonarClosedSubstate {
     Complete,
     Incomplete
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SonarState {
     Open(SonarOpenSubstate),
     Closed(SonarClosedSubstate),
     Archived
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Sonar {
     id: SonarId,
-    origin: OriginId,
     area: AreaId,
     parent: Option<SonarId>,
     title: String,
@@ -45,15 +53,20 @@ pub struct Sonar {
     history: Vec<SonarHistory>
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SonarHistory {
     from_state: Option<SonarState>,
-    to_state: SonarState
+    to_state: SonarState,
+    at: Timestamp
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Area {
     id: AreaId,
     parent: Option<AreaId>,
-    name: String
+    name: String,
+    created_on: Timestamp,
+    updated_on: Timestamp,
+    // if not none, is archived
+    archived_on: Option<Timestamp>
 }

@@ -46,8 +46,6 @@ An area has a name.
 
 Areas are related to other areas by a parent/child relationship (at most one parent)
 
-Areas must have the same origin as their parent
-
 Areas store created on/last updated on/archived on datetimes.
 
 Areas are canonically identified by an ID.

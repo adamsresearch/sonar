@@ -1,5 +1,9 @@
+#![allow(dead_code)]
+
 mod core;
 mod db;
+mod error;
+mod transport;
 mod upstream;
 
 struct UserServer {

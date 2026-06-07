@@ -4,4 +4,5 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-jiff = "0.2.28"
+jiff = { version = "0.2.28", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
