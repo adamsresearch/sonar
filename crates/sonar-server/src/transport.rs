@@ -20,9 +20,9 @@ use async_trait::async_trait;
 use jiff::Timestamp;
 use tokio::sync::Mutex as AsyncMutex;
 
-use crate::core::{Core, Edit, EditOutcome};
-use crate::error::Result;
-use crate::upstream::{Origin, Snapshot};
+use crate::core::{Core, Edit, EditOutcome, Origin};
+use crate::error::{Error, Result};
+use crate::upstream::Snapshot;
 
 #[async_trait]
 pub(crate) trait Transport: Send + Sync {
@@ -36,6 +36,24 @@ pub(crate) trait Transport: Send + Sync {
     /// `cached == true` returns the upstream's cached set; `cached == false`
     /// asks it to reassemble by recursing through its own upstreams.
     async fn discover(&self, cached: bool) -> Result<Vec<Origin>>;
+}
+
+/// Lets tests hold an `Arc` handle to a transport (to flip its link state or
+/// inspect recorded calls) while still moving a `Box<dyn Transport>` into an
+/// `Upstream`.
+#[async_trait]
+impl<T: Transport + ?Sized> Transport for Arc<T> {
+    async fn snapshot(&self, since: Timestamp) -> Result<Snapshot> {
+        (**self).snapshot(since).await
+    }
+
+    async fn forward(&self, edit: &Edit) -> Result<EditOutcome> {
+        (**self).forward(edit).await
+    }
+
+    async fn discover(&self, cached: bool) -> Result<Vec<Origin>> {
+        (**self).discover(cached).await
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -109,20 +127,32 @@ impl StubTransport {
     pub(crate) fn is_connected(&self) -> bool {
         self.up.load(Ordering::SeqCst)
     }
+
+    fn guard(&self) -> Result<()> {
+        if self.is_connected() {
+            Ok(())
+        } else {
+            Err(Error::Transport("stub link down".into()))
+        }
+    }
 }
 
 #[async_trait]
 impl Transport for StubTransport {
-    async fn snapshot(&self, since: Timestamp) -> Result<Snapshot> {
-        todo!()
+    async fn snapshot(&self, _since: Timestamp) -> Result<Snapshot> {
+        self.guard()?;
+        Ok(self.snapshot.lock().unwrap().clone())
     }
 
     async fn forward(&self, edit: &Edit) -> Result<EditOutcome> {
-        todo!()
+        self.guard()?;
+        self.forwarded.lock().unwrap().push(edit.clone());
+        (self.forward_result)(edit)
     }
 
-    async fn discover(&self, cached: bool) -> Result<Vec<Origin>> {
-        todo!()
+    async fn discover(&self, _cached: bool) -> Result<Vec<Origin>> {
+        self.guard()?;
+        Ok(self.origins.lock().unwrap().clone())
     }
 }
 
@@ -156,19 +186,30 @@ impl CoreTransport {
     pub(crate) fn is_connected(&self) -> bool {
         self.up.load(Ordering::SeqCst)
     }
+
+    fn guard(&self) -> Result<()> {
+        if self.is_connected() {
+            Ok(())
+        } else {
+            Err(Error::Transport("core link down".into()))
+        }
+    }
 }
 
 #[async_trait]
 impl Transport for CoreTransport {
     async fn snapshot(&self, since: Timestamp) -> Result<Snapshot> {
-        todo!()
+        self.guard()?;
+        self.remote.lock().await.serve_snapshot(since).await
     }
 
     async fn forward(&self, edit: &Edit) -> Result<EditOutcome> {
-        todo!()
+        self.guard()?;
+        self.remote.lock().await.serve_forward(edit).await
     }
 
     async fn discover(&self, cached: bool) -> Result<Vec<Origin>> {
-        todo!()
+        self.guard()?;
+        self.remote.lock().await.discover(cached).await
     }
 }

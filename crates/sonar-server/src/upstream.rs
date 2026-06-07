@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use sonar_common::{Area, OriginId, Sonar, SonarId};
 
-use crate::core::{Edit, EditOutcome};
+use crate::core::{Edit, EditOutcome, Origin};
 use crate::error::Result;
 use crate::transport::Transport;
 
@@ -29,13 +29,6 @@ pub(crate) struct Snapshot {
     pub blockers: Vec<Blocker>,
     pub relations: Vec<Related>
 }
-
-/// A node in the discovered ancestry graph: an origin and the origins it
-/// mirrors directly. Carrying the parent set (not just the id) makes discovery
-/// a path-vector protocol — a server detects a cycle by finding its own origin
-/// reachable through an upstream (see docs/llm/origin-discovery.md).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Origin { pub id: OriginId, pub upstreams: Vec<OriginId> }
 
 /// A server's handle on one upstream. Owns the connection-level bookkeeping —
 /// dirty flag, last-refresh time, a configurable TTL, and the cached discovery
@@ -111,5 +104,105 @@ impl Upstream {
     /// triggers the deep synchronous pull (see docs/llm/origin-discovery.md).
     pub(crate) async fn discover(&self, cached: bool) -> Result<Vec<Origin>> {
         todo!()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use crate::core::{Edit, EditOutcome, Origin, SonarEdit};
+    use crate::error::Error;
+    use crate::testutil::*;
+    use crate::transport::StubTransport;
+
+    use super::Upstream;
+
+    /// A connected stub whose `forward` always succeeds with a dummy sonar.
+    fn stub() -> Arc<StubTransport> {
+        Arc::new(StubTransport::new(empty_snapshot(), Vec::new(), |_edit| {
+            Ok(EditOutcome::Sonar(SonarBuilder::new(sid("o", 1), aid("o", 1)).build()))
+        }))
+    }
+
+    fn upstream_with(origin: &str, transport: Arc<StubTransport>) -> Upstream {
+        Upstream::new(oid(origin), Duration::from_millis(5), Box::new(transport))
+    }
+
+    #[test]
+    fn exposes_origin_and_ttl() {
+        let up = upstream_with("root", stub());
+        assert_eq!(up.origin(), &oid("root"));
+        assert_eq!(up.ttl(), Duration::from_millis(5));
+    }
+
+    #[test]
+    fn dirty_flag_round_trips() {
+        let up = upstream_with("root", stub());
+        assert!(!up.is_dirty());
+        up.mark_dirty();
+        assert!(up.is_dirty());
+        up.mark_clean();
+        assert!(!up.is_dirty());
+    }
+
+    #[tokio::test]
+    async fn forward_records_marks_dirty_and_returns_outcome() {
+        let t = stub();
+        let up = upstream_with("root", t.clone());
+        let edit = Edit::Sonar(sid("o", 1), SonarEdit::Title("x".into()));
+
+        let out = up.forward(&edit).await.unwrap();
+        assert!(matches!(out, EditOutcome::Sonar(_)));
+        assert!(up.is_dirty(), "a forwarded edit marks the upstream dirty");
+        assert_eq!(t.forwarded.lock().unwrap().len(), 1, "the edit reached the transport");
+    }
+
+    #[tokio::test]
+    async fn snapshot_updates_last_refresh() {
+        let up = upstream_with("root", stub());
+        assert!(up.last_refresh().is_none());
+        up.snapshot(ts(0)).await.unwrap();
+        assert!(up.last_refresh().is_some());
+    }
+
+    #[tokio::test]
+    async fn discover_populates_routing_table() {
+        let origins = vec![
+            Origin { id: oid("root"), upstreams: Vec::new() },
+            Origin { id: oid("mid"), upstreams: vec![oid("root")] },
+        ];
+        let t = Arc::new(StubTransport::new(empty_snapshot(), origins.clone(), |_e| {
+            Ok(EditOutcome::Sonar(SonarBuilder::new(sid("o", 1), aid("o", 1)).build()))
+        }));
+        let up = upstream_with("mid", t);
+
+        assert!(!up.is_routable(&oid("root")), "nothing routable before discovery");
+        let got = up.discover(true).await.unwrap();
+        assert_eq!(got, origins);
+        assert!(up.is_routable(&oid("root")));
+        assert!(up.is_routable(&oid("mid")));
+        assert!(!up.is_routable(&oid("leaf")));
+    }
+
+    #[tokio::test]
+    async fn calls_fail_when_link_is_down() {
+        let t = stub();
+        let up = upstream_with("root", t.clone());
+
+        // Healthy.
+        up.snapshot(ts(0)).await.unwrap();
+
+        // Cut the link: every call surfaces a transport error.
+        t.set_connected(false);
+        assert!(matches!(up.snapshot(ts(0)).await, Err(Error::Transport(_))));
+        let edit = Edit::Sonar(sid("o", 1), SonarEdit::Title("x".into()));
+        assert!(matches!(up.forward(&edit).await, Err(Error::Transport(_))));
+        assert!(matches!(up.discover(true).await, Err(Error::Transport(_))));
+
+        // Restore.
+        t.set_connected(true);
+        up.snapshot(ts(0)).await.unwrap();
     }
 }

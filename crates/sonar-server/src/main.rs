@@ -6,6 +6,11 @@ mod error;
 mod transport;
 mod upstream;
 
+#[cfg(test)]
+mod testutil;
+#[cfg(test)]
+mod integration_tests;
+
 struct UserServer {
 }
 
