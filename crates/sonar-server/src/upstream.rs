@@ -1,5 +1,5 @@
 use std::sync::Mutex;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use jiff::Timestamp;
@@ -60,50 +60,56 @@ impl Upstream {
     }
 
     pub(crate) fn origin(&self) -> &OriginId {
-        todo!()
+        &self.origin
     }
 
     pub(crate) fn ttl(&self) -> Duration {
-        todo!()
+        self.ttl
     }
 
     pub(crate) fn is_dirty(&self) -> bool {
-        todo!()
+        self.dirty.load(Ordering::SeqCst)
     }
 
     pub(crate) fn mark_dirty(&self) {
-        todo!()
+        self.dirty.store(true, Ordering::SeqCst);
     }
 
     pub(crate) fn mark_clean(&self) {
-        todo!()
+        self.dirty.store(false, Ordering::SeqCst);
     }
 
     pub(crate) fn last_refresh(&self) -> Option<Timestamp> {
-        todo!()
+        *self.last_refresh.lock().unwrap()
     }
 
     /// Is `origin` reachable through this upstream, per the cached discovery
     /// table? A sync read of the cache — no I/O.
     pub(crate) fn is_routable(&self, origin: &OriginId) -> bool {
-        todo!()
+        self.routes.lock().unwrap().iter().any(|o| &o.id == origin)
     }
 
     /// Pull the set of upstream resources changed since `since`.
     pub(crate) async fn snapshot(&self, since: Timestamp) -> Result<Snapshot> {
-        todo!()
+        let snapshot = self.transport.snapshot(since).await?;
+        *self.last_refresh.lock().unwrap() = Some(Timestamp::now());
+        Ok(snapshot)
     }
 
     /// Forward a modification to the upstream and return the edited resource.
     /// Marks the upstream dirty so the next tick refreshes it.
     pub(crate) async fn forward(&self, edit: &Edit) -> Result<EditOutcome> {
-        todo!()
+        let outcome = self.transport.forward(edit).await?;
+        self.mark_dirty();
+        Ok(outcome)
     }
 
     /// Refresh the cached discovery table from this upstream. `cached == false`
     /// triggers the deep synchronous pull (see docs/llm/origin-discovery.md).
     pub(crate) async fn discover(&self, cached: bool) -> Result<Vec<Origin>> {
-        todo!()
+        let origins = self.transport.discover(cached).await?;
+        *self.routes.lock().unwrap() = origins.clone();
+        Ok(origins)
     }
 }
 

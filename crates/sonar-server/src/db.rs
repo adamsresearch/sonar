@@ -1,63 +1,835 @@
 use std::path::Path;
 
-use sonar_common::query::{AreaQuery, SonarQuery};
-use sonar_common::{Area, AreaId, Sonar, SonarId};
+use jiff::Timestamp;
+use sqlx::sqlite::{SqlitePoolOptions, SqliteRow};
+use sqlx::{Row, SqlitePool};
 
-use crate::error::Result;
+use sonar_common::query::{
+    AreaMatch, AreaParentMatch, AreaPredicate, AreaQuery, DateMatch, Query, RelMatch,
+    SonarPredicate, SonarQuery, StateMatch, StrMatch,
+};
+use sonar_common::{
+    Area, AreaId, OriginId, Sonar, SonarClosedSubstate, SonarHistory, SonarId, SonarOpenSubstate,
+    SonarState,
+};
+
+use crate::error::{Error, Result};
+use crate::upstream::{Blocker, Related};
+
+// A fully relational schema: every queryable field is its own column, so the
+// query engine (see `translate`) can push filtering down into SQLite rather
+// than loading rows and evaluating in Rust. There is deliberately no JSON.
+//
+// Ids are (origin, local): `local` is a resource's own number within its
+// origin; foreign references store the referenced number under a `_inner`
+// column. State is split into a `state` discriminant (open/closed/archived)
+// and a nullable `substate` (active/inactive/complete/incomplete). A sonar's
+// state-change `history` lives in its own ordered child table.
+const SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS areas (
+        origin TEXT NOT NULL,
+        local INTEGER NOT NULL,
+        parent_origin TEXT,
+        parent_inner INTEGER,
+        name TEXT NOT NULL,
+        created INTEGER NOT NULL,
+        updated INTEGER NOT NULL,
+        archived INTEGER,
+        PRIMARY KEY (origin, local));
+    CREATE TABLE IF NOT EXISTS sonars (
+        origin TEXT NOT NULL,
+        local INTEGER NOT NULL,
+        area_origin TEXT NOT NULL,
+        area_inner INTEGER NOT NULL,
+        parent_origin TEXT,
+        parent_inner INTEGER,
+        title TEXT NOT NULL,
+        description TEXT NOT NULL,
+        created INTEGER NOT NULL,
+        updated INTEGER NOT NULL,
+        show_on INTEGER,
+        do_on INTEGER,
+        due_on INTEGER,
+        state TEXT NOT NULL,
+        substate TEXT,
+        PRIMARY KEY (origin, local));
+    CREATE TABLE IF NOT EXISTS sonar_history (
+        origin TEXT NOT NULL,
+        local INTEGER NOT NULL,
+        seq INTEGER NOT NULL,
+        from_state TEXT,
+        from_substate TEXT,
+        to_state TEXT NOT NULL,
+        to_substate TEXT,
+        at INTEGER NOT NULL,
+        PRIMARY KEY (origin, local, seq));
+    CREATE TABLE IF NOT EXISTS relations (
+        a_origin TEXT NOT NULL, a_inner INTEGER NOT NULL,
+        b_origin TEXT NOT NULL, b_inner INTEGER NOT NULL,
+        created INTEGER NOT NULL,
+        PRIMARY KEY (a_origin, a_inner, b_origin, b_inner));
+    CREATE TABLE IF NOT EXISTS blockers (
+        blocked_origin TEXT NOT NULL, blocked_inner INTEGER NOT NULL,
+        blocker_origin TEXT NOT NULL, blocker_inner INTEGER NOT NULL,
+        created INTEGER NOT NULL,
+        PRIMARY KEY (blocked_origin, blocked_inner, blocker_origin, blocker_inner));
+";
+
+const SONAR_COLS: &str = "s.origin, s.local, s.area_origin, s.area_inner, s.parent_origin, \
+    s.parent_inner, s.title, s.description, s.created, s.updated, s.show_on, s.do_on, s.due_on, \
+    s.state, s.substate";
+
+const AREA_COLS: &str =
+    "a.origin, a.local, a.parent_origin, a.parent_inner, a.name, a.created, a.updated, a.archived";
+
+// Inclusive ancestor closure of every area: one (origin, local) -> (anc_origin,
+// anc_local) row per area/ancestor pair (each area is its own ancestor). Lets
+// `Under` predicates resolve area-tree containment entirely in SQL. Emitted
+// only when a query actually needs it (see `Sql::needs_anc`).
+const AREA_ANC_CTE: &str = "WITH RECURSIVE area_anc(origin, local, anc_origin, anc_local) AS (
+    SELECT origin, local, origin, local FROM areas
+    UNION ALL
+    SELECT aa.origin, aa.local, ar.parent_origin, ar.parent_inner
+    FROM area_anc aa
+    JOIN areas ar ON ar.origin = aa.anc_origin AND ar.local = aa.anc_local
+    WHERE ar.parent_origin IS NOT NULL
+) ";
 
 // Handles:
-// - SQLite serialization
-// - query execution
+// - SQLite persistence (a column per queryable field; no JSON)
+// - translating a `Query` AST into a SQL `WHERE` clause and running it
 // - DB interfacing
-pub(crate) struct Database {}
+pub(crate) struct Database {
+    pool: SqlitePool,
+    schema: tokio::sync::OnceCell<()>,
+}
 
 impl Database {
-    /// Open (creating if absent) the SQLite-backed store at `path`.
+    /// Open (creating if absent) the SQLite-backed store at `path`. The pool is
+    /// lazy; the schema is created on first use (`pool`).
     pub(crate) fn open(path: &Path) -> Result<Self> {
-        todo!()
+        let url = if path == Path::new(":memory:") {
+            "sqlite::memory:".to_string()
+        } else {
+            format!("sqlite://{}?mode=rwc", path.display())
+        };
+        let pool = SqlitePoolOptions::new()
+            // Keep a single connection so an in-memory DB persists for this pool.
+            .max_connections(1)
+            .connect_lazy(&url)
+            .map_err(stor)?;
+        Ok(Database { pool, schema: tokio::sync::OnceCell::new() })
     }
 
-    /// Insert or overwrite a sonar (used for local creates/edits and for
-    /// pushing reconciled upstream resources).
+    /// The connection pool, ensuring the schema has been created exactly once.
+    async fn pool(&self) -> Result<&SqlitePool> {
+        self.schema
+            .get_or_try_init(|| async {
+                sqlx::raw_sql(SCHEMA).execute(&self.pool).await.map_err(stor)?;
+                Ok::<(), Error>(())
+            })
+            .await?;
+        Ok(&self.pool)
+    }
+
+    /// Insert or overwrite a sonar — but only when the incoming `updated_on` is
+    /// newer than the stored one (the monotonic guard from edit-propagation.md),
+    /// enforced atomically by the `ON CONFLICT ... WHERE` upsert. The
+    /// state-change history is rewritten in the same transaction, but only when
+    /// the upsert actually took effect (so a stale write leaves history intact).
     pub(crate) async fn put_sonar(&self, sonar: Sonar) -> Result<()> {
-        todo!()
+        let pool = self.pool().await?;
+        let (state, substate) = encode_state(sonar.state());
+        let mut tx = pool.begin().await.map_err(stor)?;
+        let res = sqlx::query(
+            "INSERT INTO sonars (origin, local, area_origin, area_inner, parent_origin,
+                 parent_inner, title, description, created, updated, show_on, do_on, due_on,
+                 state, substate)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(origin, local) DO UPDATE SET
+                 area_origin = excluded.area_origin, area_inner = excluded.area_inner,
+                 parent_origin = excluded.parent_origin, parent_inner = excluded.parent_inner,
+                 title = excluded.title, description = excluded.description,
+                 created = excluded.created, updated = excluded.updated,
+                 show_on = excluded.show_on, do_on = excluded.do_on, due_on = excluded.due_on,
+                 state = excluded.state, substate = excluded.substate
+             WHERE excluded.updated > sonars.updated",
+        )
+        .bind(sonar.id().origin.as_str())
+        .bind(sonar.id().inner as i64)
+        .bind(sonar.area().origin.as_str())
+        .bind(sonar.area().inner as i64)
+        .bind(sonar.parent().map(|p| p.origin.as_str()))
+        .bind(sonar.parent().map(|p| p.inner as i64))
+        .bind(sonar.title())
+        .bind(sonar.description())
+        .bind(nanos(sonar.created_on()))
+        .bind(nanos(sonar.updated_on()))
+        .bind(sonar.show_on().map(nanos))
+        .bind(sonar.do_on().map(nanos))
+        .bind(sonar.due_on().map(nanos))
+        .bind(state)
+        .bind(substate)
+        .execute(&mut *tx)
+        .await
+        .map_err(stor)?;
+
+        if res.rows_affected() > 0 {
+            sqlx::query("DELETE FROM sonar_history WHERE origin = ? AND local = ?")
+                .bind(sonar.id().origin.as_str())
+                .bind(sonar.id().inner as i64)
+                .execute(&mut *tx)
+                .await
+                .map_err(stor)?;
+            for (seq, h) in sonar.history().iter().enumerate() {
+                let (to_state, to_substate) = encode_state(h.to_state());
+                let (from_state, from_substate) = match h.from_state() {
+                    Some(s) => {
+                        let (st, sub) = encode_state(s);
+                        (Some(st), sub)
+                    }
+                    None => (None, None),
+                };
+                sqlx::query(
+                    "INSERT INTO sonar_history (origin, local, seq, from_state, from_substate,
+                         to_state, to_substate, at)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(sonar.id().origin.as_str())
+                .bind(sonar.id().inner as i64)
+                .bind(seq as i64)
+                .bind(from_state)
+                .bind(from_substate)
+                .bind(to_state)
+                .bind(to_substate)
+                .bind(nanos(h.at()))
+                .execute(&mut *tx)
+                .await
+                .map_err(stor)?;
+            }
+        }
+
+        tx.commit().await.map_err(stor)?;
+        Ok(())
     }
 
     pub(crate) async fn get_sonar(&self, id: &SonarId) -> Result<Sonar> {
-        todo!()
+        let pool = self.pool().await?;
+        let row = sqlx::query(&format!(
+            "SELECT {SONAR_COLS} FROM sonars s WHERE s.origin = ? AND s.local = ?"
+        ))
+        .bind(id.origin.as_str())
+        .bind(id.inner as i64)
+        .fetch_optional(pool)
+        .await
+        .map_err(stor)?;
+        match row {
+            Some(r) => row_to_sonar(pool, &r).await,
+            None => Err(Error::SonarNotFound(id.clone())),
+        }
     }
 
     pub(crate) async fn query_sonars(&self, query: &SonarQuery) -> Result<Vec<Sonar>> {
-        todo!()
+        let pool = self.pool().await?;
+        let mut sql = Sql::new();
+        let where_clause = translate(query, &mut sql, &sonar_clause);
+        let cte = if sql.needs_anc { AREA_ANC_CTE } else { "" };
+        let stmt = format!("{cte}SELECT {SONAR_COLS} FROM sonars s WHERE {where_clause}");
+        let rows = sql.bind(sqlx::query(&stmt)).fetch_all(pool).await.map_err(stor)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(row_to_sonar(pool, &r).await?);
+        }
+        Ok(out)
     }
 
     pub(crate) async fn put_area(&self, area: Area) -> Result<()> {
-        todo!()
+        let pool = self.pool().await?;
+        sqlx::query(
+            "INSERT INTO areas (origin, local, parent_origin, parent_inner, name, created,
+                 updated, archived)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(origin, local) DO UPDATE SET
+                 parent_origin = excluded.parent_origin, parent_inner = excluded.parent_inner,
+                 name = excluded.name, created = excluded.created, updated = excluded.updated,
+                 archived = excluded.archived
+             WHERE excluded.updated > areas.updated",
+        )
+        .bind(area.id().origin.as_str())
+        .bind(area.id().inner as i64)
+        .bind(area.parent().map(|p| p.origin.as_str()))
+        .bind(area.parent().map(|p| p.inner as i64))
+        .bind(area.name())
+        .bind(nanos(area.created_on()))
+        .bind(nanos(area.updated_on()))
+        .bind(area.archived_on().map(nanos))
+        .execute(pool)
+        .await
+        .map_err(stor)?;
+        Ok(())
     }
 
     pub(crate) async fn get_area(&self, id: &AreaId) -> Result<Area> {
-        todo!()
+        let pool = self.pool().await?;
+        let row = sqlx::query(&format!(
+            "SELECT {AREA_COLS} FROM areas a WHERE a.origin = ? AND a.local = ?"
+        ))
+        .bind(id.origin.as_str())
+        .bind(id.inner as i64)
+        .fetch_optional(pool)
+        .await
+        .map_err(stor)?;
+        match row {
+            Some(r) => Ok(row_to_area(&r)?),
+            None => Err(Error::AreaNotFound(id.clone())),
+        }
     }
 
     pub(crate) async fn query_areas(&self, query: &AreaQuery) -> Result<Vec<Area>> {
-        todo!()
+        let pool = self.pool().await?;
+        let mut sql = Sql::new();
+        let where_clause = translate(query, &mut sql, &area_clause);
+        let cte = if sql.needs_anc { AREA_ANC_CTE } else { "" };
+        let stmt = format!("{cte}SELECT {AREA_COLS} FROM areas a WHERE {where_clause}");
+        let rows = sql.bind(sqlx::query(&stmt)).fetch_all(pool).await.map_err(stor)?;
+        rows.iter().map(row_to_area).collect()
     }
 
     pub(crate) async fn relate(&self, a: &SonarId, b: &SonarId) -> Result<()> {
-        todo!()
+        let pool = self.pool().await?;
+        let (lo, hi) = canon(a, b);
+        sqlx::query(
+            "INSERT OR IGNORE INTO relations (a_origin, a_inner, b_origin, b_inner, created)
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(lo.origin.as_str())
+        .bind(lo.inner as i64)
+        .bind(hi.origin.as_str())
+        .bind(hi.inner as i64)
+        .bind(nanos(Timestamp::now()))
+        .execute(pool)
+        .await
+        .map_err(stor)?;
+        Ok(())
     }
 
     pub(crate) async fn unrelate(&self, a: &SonarId, b: &SonarId) -> Result<()> {
-        todo!()
+        let pool = self.pool().await?;
+        let (lo, hi) = canon(a, b);
+        sqlx::query(
+            "DELETE FROM relations WHERE a_origin = ? AND a_inner = ? AND b_origin = ? AND b_inner = ?",
+        )
+        .bind(lo.origin.as_str())
+        .bind(lo.inner as i64)
+        .bind(hi.origin.as_str())
+        .bind(hi.inner as i64)
+        .execute(pool)
+        .await
+        .map_err(stor)?;
+        Ok(())
     }
 
     /// Record that `sonar` is blocked by `blocked_by`.
     pub(crate) async fn block(&self, sonar: &SonarId, blocked_by: &SonarId) -> Result<()> {
-        todo!()
+        let pool = self.pool().await?;
+        sqlx::query(
+            "INSERT OR IGNORE INTO blockers (blocked_origin, blocked_inner, blocker_origin,
+                 blocker_inner, created)
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(sonar.origin.as_str())
+        .bind(sonar.inner as i64)
+        .bind(blocked_by.origin.as_str())
+        .bind(blocked_by.inner as i64)
+        .bind(nanos(Timestamp::now()))
+        .execute(pool)
+        .await
+        .map_err(stor)?;
+        Ok(())
     }
 
     pub(crate) async fn unblock(&self, sonar: &SonarId, blocked_by: &SonarId) -> Result<()> {
-        todo!()
+        let pool = self.pool().await?;
+        sqlx::query(
+            "DELETE FROM blockers WHERE blocked_origin = ? AND blocked_inner = ?
+                 AND blocker_origin = ? AND blocker_inner = ?",
+        )
+        .bind(sonar.origin.as_str())
+        .bind(sonar.inner as i64)
+        .bind(blocked_by.origin.as_str())
+        .bind(blocked_by.inner as i64)
+        .execute(pool)
+        .await
+        .map_err(stor)?;
+        Ok(())
+    }
+
+    /// All blocking edges, for assembling an upstream snapshot.
+    pub(crate) async fn blockers(&self) -> Result<Vec<Blocker>> {
+        let pool = self.pool().await?;
+        let rows = sqlx::query(
+            "SELECT blocked_origin, blocked_inner, blocker_origin, blocker_inner, created
+             FROM blockers",
+        )
+        .fetch_all(pool)
+        .await
+        .map_err(stor)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(Blocker {
+                blocked: id_at(&r, "blocked_origin", "blocked_inner")?,
+                blocker: id_at(&r, "blocker_origin", "blocker_inner")?,
+                created_on: from_nanos(r.try_get("created").map_err(stor)?),
+            });
+        }
+        Ok(out)
+    }
+
+    /// All relation edges, for assembling an upstream snapshot.
+    pub(crate) async fn relations(&self) -> Result<Vec<Related>> {
+        let pool = self.pool().await?;
+        let rows = sqlx::query("SELECT a_origin, a_inner, b_origin, b_inner, created FROM relations")
+            .fetch_all(pool)
+            .await
+            .map_err(stor)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(Related {
+                a: id_at(&r, "a_origin", "a_inner")?,
+                b: id_at(&r, "b_origin", "b_inner")?,
+                created_on: from_nanos(r.try_get("created").map_err(stor)?),
+            });
+        }
+        Ok(out)
+    }
+}
+
+// ----- query translation -----
+
+/// A SQL value to bind. Every bound parameter in this module is either text (an
+/// origin string, title, state name, …) or an integer (a local id or a
+/// nanosecond timestamp) — never NULL, since NULL-ness is expressed in the SQL
+/// itself (`IS NULL` / `IS NOT NULL`).
+enum Val {
+    Text(String),
+    Int(i64),
+}
+
+/// Accumulates the bind parameters for a translated query, in `?`-placeholder
+/// order, plus a flag for whether the area-ancestor CTE must be prepended.
+struct Sql {
+    params: Vec<Val>,
+    needs_anc: bool,
+}
+
+impl Sql {
+    fn new() -> Self {
+        Sql { params: Vec::new(), needs_anc: false }
+    }
+
+    fn text(&mut self, s: &str) {
+        self.params.push(Val::Text(s.to_string()));
+    }
+
+    fn int(&mut self, i: i64) {
+        self.params.push(Val::Int(i));
+    }
+
+    /// Bind the accumulated parameters onto a prepared query, in order.
+    fn bind<'q>(
+        &'q self,
+        mut q: sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>>,
+    ) -> sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>> {
+        for v in &self.params {
+            q = match v {
+                Val::Text(s) => q.bind(s.as_str()),
+                Val::Int(i) => q.bind(*i),
+            };
+        }
+        q
+    }
+}
+
+/// Translate a `Query` AST into a boolean SQL expression, pushing bind values
+/// into `sql`. The `pred` closure renders a single (entity-specific) predicate.
+/// Each predicate is parenthesized so it composes safely under `NOT`/`AND`/`OR`.
+fn translate<P>(q: &Query<P>, sql: &mut Sql, pred: &impl Fn(&P, &mut Sql) -> String) -> String {
+    match q {
+        Query::All => "1".to_string(),
+        Query::Predicate(p) => format!("({})", pred(p, sql)),
+        Query::Not(b) => format!("(NOT {})", translate(b, sql, pred)),
+        Query::And(v) => {
+            if v.is_empty() {
+                return "1".to_string();
+            }
+            let parts: Vec<_> = v.iter().map(|x| translate(x, sql, pred)).collect();
+            format!("({})", parts.join(" AND "))
+        }
+        Query::Or(v) => {
+            if v.is_empty() {
+                return "0".to_string();
+            }
+            let parts: Vec<_> = v.iter().map(|x| translate(x, sql, pred)).collect();
+            format!("({})", parts.join(" OR "))
+        }
+    }
+}
+
+/// Literal, case-sensitive string matching (mirrors Rust's `str` methods, not
+/// SQL `LIKE`): `instr`/`substr` keep `%`/`_` and case significant.
+fn str_clause(col: &str, m: &StrMatch, sql: &mut Sql) -> String {
+    match m {
+        StrMatch::Eq(x) => {
+            sql.text(x);
+            format!("{col} = ?")
+        }
+        StrMatch::Contains(x) => {
+            sql.text(x);
+            format!("instr({col}, ?) > 0")
+        }
+        StrMatch::StartsWith(x) => {
+            sql.text(x);
+            sql.text(x);
+            format!("substr({col}, 1, length(?)) = ?")
+        }
+        StrMatch::EndsWith(x) => {
+            sql.text(x);
+            sql.text(x);
+            format!("substr({col}, -length(?)) = ?")
+        }
+    }
+}
+
+/// Date matching against a (possibly NULL) nanosecond column. A bounded match
+/// also requires the column be set, mirroring `Option::is_some_and`.
+fn date_clause(col: &str, m: &DateMatch, sql: &mut Sql) -> String {
+    match m {
+        DateMatch::Before(t) => {
+            sql.int(nanos(*t));
+            format!("{col} IS NOT NULL AND {col} < ?")
+        }
+        DateMatch::After(t) => {
+            sql.int(nanos(*t));
+            format!("{col} IS NOT NULL AND {col} > ?")
+        }
+        DateMatch::Between(a, b) => {
+            sql.int(nanos(*a));
+            sql.int(nanos(*b));
+            format!("{col} IS NOT NULL AND {col} >= ? AND {col} <= ?")
+        }
+        DateMatch::IsSet => format!("{col} IS NOT NULL"),
+        DateMatch::IsUnset => format!("{col} IS NULL"),
+    }
+}
+
+/// A single concrete state as a `(state = ? AND substate …)` test.
+fn state_is(s: &SonarState, sql: &mut Sql) -> String {
+    let (state, substate) = encode_state(s);
+    sql.text(state);
+    match substate {
+        Some(sub) => {
+            sql.text(sub);
+            "s.state = ? AND s.substate = ?".to_string()
+        }
+        None => "s.state = ? AND s.substate IS NULL".to_string(),
+    }
+}
+
+fn state_clause(m: &StateMatch, sql: &mut Sql) -> String {
+    match m {
+        StateMatch::Is(x) => state_is(x, sql),
+        StateMatch::OneOf(xs) => {
+            if xs.is_empty() {
+                return "0".to_string();
+            }
+            let parts: Vec<_> = xs.iter().map(|x| format!("({})", state_is(x, sql))).collect();
+            parts.join(" OR ")
+        }
+        StateMatch::IsOpen => {
+            sql.text("open");
+            "s.state = ?".to_string()
+        }
+        StateMatch::IsClosed => {
+            sql.text("closed");
+            "s.state = ?".to_string()
+        }
+        StateMatch::IsArchived => {
+            sql.text("archived");
+            "s.state = ?".to_string()
+        }
+    }
+}
+
+fn sonar_area_clause(m: &AreaMatch, sql: &mut Sql) -> String {
+    match m {
+        AreaMatch::Is(a) => {
+            sql.text(a.origin.as_str());
+            sql.int(a.inner as i64);
+            "s.area_origin = ? AND s.area_inner = ?".to_string()
+        }
+        AreaMatch::Under(a) => {
+            sql.needs_anc = true;
+            sql.text(a.origin.as_str());
+            sql.int(a.inner as i64);
+            "EXISTS (SELECT 1 FROM area_anc t WHERE t.origin = s.area_origin
+                 AND t.local = s.area_inner AND t.anc_origin = ? AND t.anc_local = ?)"
+                .to_string()
+        }
+    }
+}
+
+fn rel_clause(m: &RelMatch, sql: &mut Sql) -> String {
+    match m {
+        RelMatch::HasParent => "s.parent_origin IS NOT NULL".to_string(),
+        RelMatch::ParentIs(id) => {
+            sql.text(id.origin.as_str());
+            sql.int(id.inner as i64);
+            "s.parent_origin = ? AND s.parent_inner = ?".to_string()
+        }
+        RelMatch::HasChildren => {
+            "EXISTS (SELECT 1 FROM sonars c WHERE c.parent_origin = s.origin
+                 AND c.parent_inner = s.local)"
+                .to_string()
+        }
+        RelMatch::Blocks(t) => {
+            sql.text(t.origin.as_str());
+            sql.int(t.inner as i64);
+            "EXISTS (SELECT 1 FROM blockers b WHERE b.blocker_origin = s.origin
+                 AND b.blocker_inner = s.local AND b.blocked_origin = ? AND b.blocked_inner = ?)"
+                .to_string()
+        }
+        RelMatch::IsBlockedBy(o) => {
+            sql.text(o.origin.as_str());
+            sql.int(o.inner as i64);
+            "EXISTS (SELECT 1 FROM blockers b WHERE b.blocked_origin = s.origin
+                 AND b.blocked_inner = s.local AND b.blocker_origin = ? AND b.blocker_inner = ?)"
+                .to_string()
+        }
+        RelMatch::IsBlocked => {
+            "EXISTS (SELECT 1 FROM blockers b WHERE b.blocked_origin = s.origin
+                 AND b.blocked_inner = s.local)"
+                .to_string()
+        }
+        RelMatch::RelatedTo(o) => {
+            sql.text(o.origin.as_str());
+            sql.int(o.inner as i64);
+            sql.text(o.origin.as_str());
+            sql.int(o.inner as i64);
+            "EXISTS (SELECT 1 FROM relations r WHERE
+                 (r.a_origin = s.origin AND r.a_inner = s.local AND r.b_origin = ? AND r.b_inner = ?)
+              OR (r.a_origin = ? AND r.a_inner = ? AND r.b_origin = s.origin AND r.b_inner = s.local))"
+                .to_string()
+        }
+    }
+}
+
+fn sonar_clause(p: &SonarPredicate, sql: &mut Sql) -> String {
+    match p {
+        SonarPredicate::Title(m) => str_clause("s.title", m, sql),
+        SonarPredicate::Description(m) => str_clause("s.description", m, sql),
+        SonarPredicate::Origin(o) => {
+            sql.text(o.as_str());
+            "s.origin = ?".to_string()
+        }
+        SonarPredicate::Area(m) => sonar_area_clause(m, sql),
+        SonarPredicate::State(m) => state_clause(m, sql),
+        SonarPredicate::Show(m) => date_clause("s.show_on", m, sql),
+        SonarPredicate::Do(m) => date_clause("s.do_on", m, sql),
+        SonarPredicate::Due(m) => date_clause("s.due_on", m, sql),
+        SonarPredicate::Created(m) => date_clause("s.created", m, sql),
+        SonarPredicate::Updated(m) => date_clause("s.updated", m, sql),
+        SonarPredicate::Rel(m) => rel_clause(m, sql),
+    }
+}
+
+fn area_parent_clause(m: &AreaParentMatch, sql: &mut Sql) -> String {
+    match m {
+        AreaParentMatch::IsRoot => "a.parent_origin IS NULL".to_string(),
+        AreaParentMatch::HasParent => "a.parent_origin IS NOT NULL".to_string(),
+        AreaParentMatch::ParentIs(id) => {
+            sql.text(id.origin.as_str());
+            sql.int(id.inner as i64);
+            "a.parent_origin = ? AND a.parent_inner = ?".to_string()
+        }
+        AreaParentMatch::Under(id) => {
+            sql.needs_anc = true;
+            sql.text(id.origin.as_str());
+            sql.int(id.inner as i64);
+            // Strict ancestry: `id` is an ancestor of `a`, but not `a` itself.
+            "EXISTS (SELECT 1 FROM area_anc t WHERE t.origin = a.origin AND t.local = a.local
+                 AND t.anc_origin = ? AND t.anc_local = ?
+                 AND NOT (t.origin = t.anc_origin AND t.local = t.anc_local))"
+                .to_string()
+        }
+    }
+}
+
+fn area_clause(p: &AreaPredicate, sql: &mut Sql) -> String {
+    match p {
+        AreaPredicate::Name(m) => str_clause("a.name", m, sql),
+        AreaPredicate::Origin(o) => {
+            sql.text(o.as_str());
+            "a.origin = ?".to_string()
+        }
+        AreaPredicate::Parent(m) => area_parent_clause(m, sql),
+        AreaPredicate::Created(m) => date_clause("a.created", m, sql),
+        AreaPredicate::Updated(m) => date_clause("a.updated", m, sql),
+        AreaPredicate::Archived(m) => date_clause("a.archived", m, sql),
+    }
+}
+
+// ----- row decoding -----
+
+async fn row_to_sonar(pool: &SqlitePool, r: &SqliteRow) -> Result<Sonar> {
+    let id = id_at(r, "origin", "local")?;
+    let area = area_id_at(r, "area_origin", "area_inner")?;
+    let parent = opt_id_at(r, "parent_origin", "parent_inner")?;
+    let title: String = r.try_get("title").map_err(stor)?;
+    let description: String = r.try_get("description").map_err(stor)?;
+    let created: i64 = r.try_get("created").map_err(stor)?;
+    let updated: i64 = r.try_get("updated").map_err(stor)?;
+    let show_on: Option<i64> = r.try_get("show_on").map_err(stor)?;
+    let do_on: Option<i64> = r.try_get("do_on").map_err(stor)?;
+    let due_on: Option<i64> = r.try_get("due_on").map_err(stor)?;
+    let state: String = r.try_get("state").map_err(stor)?;
+    let substate: Option<String> = r.try_get("substate").map_err(stor)?;
+    let state = decode_state(&state, substate.as_deref())?;
+    let history = load_history(pool, &id).await?;
+    Ok(Sonar::new(
+        id,
+        area,
+        parent,
+        title,
+        description,
+        from_nanos(created),
+        from_nanos(updated),
+        show_on.map(from_nanos),
+        do_on.map(from_nanos),
+        due_on.map(from_nanos),
+        state,
+        history,
+    ))
+}
+
+async fn load_history(pool: &SqlitePool, id: &SonarId) -> Result<Vec<SonarHistory>> {
+    let rows = sqlx::query(
+        "SELECT from_state, from_substate, to_state, to_substate, at
+         FROM sonar_history WHERE origin = ? AND local = ? ORDER BY seq",
+    )
+    .bind(id.origin.as_str())
+    .bind(id.inner as i64)
+    .fetch_all(pool)
+    .await
+    .map_err(stor)?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let from_state: Option<String> = r.try_get("from_state").map_err(stor)?;
+        let from_substate: Option<String> = r.try_get("from_substate").map_err(stor)?;
+        let to_state: String = r.try_get("to_state").map_err(stor)?;
+        let to_substate: Option<String> = r.try_get("to_substate").map_err(stor)?;
+        let at: i64 = r.try_get("at").map_err(stor)?;
+        let from = match from_state {
+            Some(s) => Some(decode_state(&s, from_substate.as_deref())?),
+            None => None,
+        };
+        let to = decode_state(&to_state, to_substate.as_deref())?;
+        out.push(SonarHistory::new(from, to, from_nanos(at)));
+    }
+    Ok(out)
+}
+
+fn row_to_area(r: &SqliteRow) -> Result<Area> {
+    let id = area_id_at(r, "origin", "local")?;
+    let parent = opt_area_id_at(r, "parent_origin", "parent_inner")?;
+    let name: String = r.try_get("name").map_err(stor)?;
+    let created: i64 = r.try_get("created").map_err(stor)?;
+    let updated: i64 = r.try_get("updated").map_err(stor)?;
+    let archived: Option<i64> = r.try_get("archived").map_err(stor)?;
+    Ok(Area::new(
+        id,
+        parent,
+        name,
+        from_nanos(created),
+        from_nanos(updated),
+        archived.map(from_nanos),
+    ))
+}
+
+// ----- helpers -----
+
+fn stor<E: std::fmt::Display>(e: E) -> Error {
+    Error::Storage(e.to_string())
+}
+
+fn nanos(t: Timestamp) -> i64 {
+    t.as_nanosecond() as i64
+}
+
+fn from_nanos(n: i64) -> Timestamp {
+    Timestamp::from_nanosecond(n as i128).expect("valid timestamp")
+}
+
+/// Read a `SonarId` from an (origin, local) column pair.
+fn id_at(r: &SqliteRow, origin: &str, inner: &str) -> Result<SonarId> {
+    let o: String = r.try_get(origin).map_err(stor)?;
+    let n: i64 = r.try_get(inner).map_err(stor)?;
+    Ok(SonarId { origin: OriginId::new(o), inner: n as u64 })
+}
+
+/// Read an optional `SonarId` from a nullable (origin, local) column pair.
+fn opt_id_at(r: &SqliteRow, origin: &str, inner: &str) -> Result<Option<SonarId>> {
+    let o: Option<String> = r.try_get(origin).map_err(stor)?;
+    let n: Option<i64> = r.try_get(inner).map_err(stor)?;
+    Ok(match (o, n) {
+        (Some(o), Some(n)) => Some(SonarId { origin: OriginId::new(o), inner: n as u64 }),
+        _ => None,
+    })
+}
+
+fn area_id_at(r: &SqliteRow, origin: &str, inner: &str) -> Result<AreaId> {
+    let o: String = r.try_get(origin).map_err(stor)?;
+    let n: i64 = r.try_get(inner).map_err(stor)?;
+    Ok(AreaId { origin: OriginId::new(o), inner: n as u64 })
+}
+
+fn opt_area_id_at(r: &SqliteRow, origin: &str, inner: &str) -> Result<Option<AreaId>> {
+    let o: Option<String> = r.try_get(origin).map_err(stor)?;
+    let n: Option<i64> = r.try_get(inner).map_err(stor)?;
+    Ok(match (o, n) {
+        (Some(o), Some(n)) => Some(AreaId { origin: OriginId::new(o), inner: n as u64 }),
+        _ => None,
+    })
+}
+
+/// Split a `SonarState` into its `(state, substate)` column encoding.
+fn encode_state(s: &SonarState) -> (&'static str, Option<&'static str>) {
+    match s {
+        SonarState::Open(SonarOpenSubstate::Active) => ("open", Some("active")),
+        SonarState::Open(SonarOpenSubstate::Inactive) => ("open", Some("inactive")),
+        SonarState::Closed(SonarClosedSubstate::Complete) => ("closed", Some("complete")),
+        SonarState::Closed(SonarClosedSubstate::Incomplete) => ("closed", Some("incomplete")),
+        SonarState::Archived => ("archived", None),
+    }
+}
+
+fn decode_state(state: &str, substate: Option<&str>) -> Result<SonarState> {
+    match (state, substate) {
+        ("open", Some("active")) => Ok(SonarState::Open(SonarOpenSubstate::Active)),
+        ("open", Some("inactive")) => Ok(SonarState::Open(SonarOpenSubstate::Inactive)),
+        ("closed", Some("complete")) => Ok(SonarState::Closed(SonarClosedSubstate::Complete)),
+        ("closed", Some("incomplete")) => Ok(SonarState::Closed(SonarClosedSubstate::Incomplete)),
+        ("archived", _) => Ok(SonarState::Archived),
+        _ => Err(Error::Storage(format!("invalid state {state:?}/{substate:?}"))),
+    }
+}
+
+/// Canonical (ordered) pair, so an undirected relation has one row regardless
+/// of argument order.
+fn canon(a: &SonarId, b: &SonarId) -> (SonarId, SonarId) {
+    if (a.origin.as_str(), a.inner) <= (b.origin.as_str(), b.inner) {
+        (a.clone(), b.clone())
+    } else {
+        (b.clone(), a.clone())
     }
 }
 
@@ -155,6 +927,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn query_title_prefix_suffix_exact() {
+        let db = mem_db();
+        let milk = SonarBuilder::new(sid("o", 1), aid("o", 1)).title("buy milk").build();
+        let eggs = SonarBuilder::new(sid("o", 2), aid("o", 1)).title("buy eggs").build();
+        let call = SonarBuilder::new(sid("o", 3), aid("o", 1)).title("call mom").build();
+        for s in [&milk, &eggs, &call] {
+            db.put_sonar(s.clone()).await.unwrap();
+        }
+        let starts = Query::Predicate(SonarPredicate::Title(StrMatch::StartsWith("buy".into())));
+        assert_eq!(
+            id_set(&db.query_sonars(&starts).await.unwrap()),
+            HashSet::from([milk.id().clone(), eggs.id().clone()])
+        );
+        let ends = Query::Predicate(SonarPredicate::Title(StrMatch::EndsWith("milk".into())));
+        assert_eq!(
+            id_set(&db.query_sonars(&ends).await.unwrap()),
+            HashSet::from([milk.id().clone()])
+        );
+        let exact = Query::Predicate(SonarPredicate::Title(StrMatch::Eq("call mom".into())));
+        assert_eq!(
+            id_set(&db.query_sonars(&exact).await.unwrap()),
+            HashSet::from([call.id().clone()])
+        );
+    }
+
+    #[tokio::test]
     async fn query_by_state() {
         let db = mem_db();
         let open = SonarBuilder::new(sid("o", 1), aid("o", 1))
@@ -181,6 +979,26 @@ mod tests {
         assert_eq!(
             id_set(&db.query_sonars(&q(StateMatch::IsArchived)).await.unwrap()),
             HashSet::from([archived.id().clone()])
+        );
+        // Exact state and OneOf.
+        assert_eq!(
+            id_set(
+                &db.query_sonars(&q(StateMatch::Is(SonarState::Open(SonarOpenSubstate::Active))))
+                    .await
+                    .unwrap()
+            ),
+            HashSet::from([open.id().clone()])
+        );
+        assert_eq!(
+            id_set(
+                &db.query_sonars(&q(StateMatch::OneOf(vec![
+                    SonarState::Open(SonarOpenSubstate::Active),
+                    SonarState::Archived
+                ])))
+                .await
+                .unwrap()
+            ),
+            HashSet::from([open.id().clone(), archived.id().clone()])
         );
     }
 
@@ -310,6 +1128,10 @@ mod tests {
             HashSet::from([child.id().clone()])
         );
         assert_eq!(
+            id_set(&db.query_sonars(&q(RelMatch::ParentIs(parent.id().clone()))).await.unwrap()),
+            HashSet::from([child.id().clone()])
+        );
+        assert_eq!(
             id_set(&db.query_sonars(&q(RelMatch::HasChildren)).await.unwrap()),
             HashSet::from([parent.id().clone()])
         );
@@ -382,6 +1204,24 @@ mod tests {
         assert_eq!(
             area_id_set(&db.query_areas(&is_archived).await.unwrap()),
             HashSet::from([archived.id().clone()])
+        );
+    }
+
+    #[tokio::test]
+    async fn query_areas_under_is_strict() {
+        let db = mem_db();
+        // root(1) -> child(2) -> grand(3)
+        let root = AreaBuilder::new(aid("o", 1)).name("root").build();
+        let child = AreaBuilder::new(aid("o", 2)).name("child").parent(aid("o", 1)).build();
+        let grand = AreaBuilder::new(aid("o", 3)).name("grand").parent(aid("o", 2)).build();
+        for a in [&root, &child, &grand] {
+            db.put_area(a.clone()).await.unwrap();
+        }
+        // Under(root) is strict: child and grand, but not root itself.
+        let under = Query::Predicate(AreaPredicate::Parent(AreaParentMatch::Under(aid("o", 1))));
+        assert_eq!(
+            area_id_set(&db.query_areas(&under).await.unwrap()),
+            HashSet::from([child.id().clone(), grand.id().clone()])
         );
     }
 }

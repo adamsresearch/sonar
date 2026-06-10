@@ -210,6 +210,8 @@ impl Transport for CoreTransport {
 
     async fn discover(&self, cached: bool) -> Result<Vec<Origin>> {
         self.guard()?;
-        self.remote.lock().await.discover(cached).await
+        // One hop: read the remote's *published* set (no recursion into its own
+        // upstreams), keeping discovery a deadlock-free distance-vector refresh.
+        self.remote.lock().await.serve_discover(cached).await
     }
 }

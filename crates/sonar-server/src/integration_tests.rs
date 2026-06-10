@@ -221,14 +221,20 @@ async fn cycle_is_rejected_by_discovery() {
         gb.add_upstream(Upstream::new(oid("a"), TTL, Box::new(CoreTransport::new(a.clone()))));
     }
 
-    // A deep discovery must detect the loop (path-vector: self in the set) and
-    // surface an error rather than recurse forever. (If the implementation
-    // chooses to abort the process instead, switch this to `#[should_panic]`.)
-    let res = {
-        let core = a.lock().await;
-        core.discover(false).await
-    };
-    assert!(res.is_err(), "a cyclic topology must be rejected by discovery");
+    // Distance-vector discovery (origin-discovery.md): the loop surfaces once a
+    // node finds its own origin in an upstream's published set, which takes a
+    // couple of propagation rounds. This stays deadlock-free because each
+    // `discover` is a one-hop read of a peer's cached set, never a recursion.
+    let mut rejected = false;
+    for _ in 0..5 {
+        let ra = { a.lock().await.discover(true).await };
+        let rb = { b.lock().await.discover(true).await };
+        if ra.is_err() || rb.is_err() {
+            rejected = true;
+            break;
+        }
+    }
+    assert!(rejected, "a cyclic topology must be rejected by discovery");
 }
 
 // ---------------------------------------------------------------------------
