@@ -23,8 +23,8 @@ use sonar_common::{OriginId, SonarId};
 
 use crate::core::{Core, NewArea, NewSonar, SonarEdit};
 use crate::error::Error;
-use crate::transport::CoreTransport;
 use crate::testutil::*;
+use crate::transport::CoreTransport;
 use crate::upstream::Upstream;
 
 type Server = Arc<Mutex<Core>>;
@@ -46,7 +46,10 @@ fn server_with(origin: &str, upstreams: &[(&Server, &str)]) -> (Server, Vec<Core
         handles.push(ct.clone());
         ups.push(Upstream::new(oid(up_origin), TTL, Box::new(ct)));
     }
-    (Arc::new(Mutex::new(Core::new(oid(origin), mem_db(), ups))), handles)
+    (
+        Arc::new(Mutex::new(Core::new(oid(origin), mem_db(), ups))),
+        handles,
+    )
 }
 
 /// Tick every server (top-down) `rounds` times: discover, then refresh.
@@ -65,7 +68,10 @@ async fn converge(servers: &[&Server], rounds: usize) {
 async fn create(server: &Server, title: &str) -> SonarId {
     let core = server.lock().await;
     let area = core
-        .create_area(NewArea { parent: None, name: format!("{title}-area") })
+        .create_area(NewArea {
+            parent: None,
+            name: format!("{title}-area"),
+        })
         .await
         .unwrap();
     let sonar = core
@@ -103,7 +109,10 @@ async fn downward_propagation_reaches_every_descendant() {
     converge(&[&root, &mid, &leaf], 4).await;
 
     assert!(all_ids(&mid).await.contains(&s), "mid should mirror root");
-    assert!(all_ids(&leaf).await.contains(&s), "leaf should mirror root transitively");
+    assert!(
+        all_ids(&leaf).await.contains(&s),
+        "leaf should mirror root transitively"
+    );
 }
 
 #[tokio::test]
@@ -116,9 +125,18 @@ async fn no_upward_leakage_to_ancestors() {
     let s = create(&leaf, "leaf-only").await;
     converge(&[&root, &mid, &leaf], 4).await;
 
-    assert!(all_ids(&leaf).await.contains(&s), "leaf keeps its own sonar");
-    assert!(!all_ids(&mid).await.contains(&s), "mid (ancestor) must NOT see leaf data");
-    assert!(!all_ids(&root).await.contains(&s), "root (ancestor) must NOT see leaf data");
+    assert!(
+        all_ids(&leaf).await.contains(&s),
+        "leaf keeps its own sonar"
+    );
+    assert!(
+        !all_ids(&mid).await.contains(&s),
+        "mid (ancestor) must NOT see leaf data"
+    );
+    assert!(
+        !all_ids(&root).await.contains(&s),
+        "root (ancestor) must NOT see leaf data"
+    );
 }
 
 #[tokio::test]
@@ -134,7 +152,9 @@ async fn edit_forwards_upward_and_reflects_back_down() {
     // confirmed result is applied back down the chain (read-your-writes).
     let edited = {
         let core = leaf.lock().await;
-        core.edit_sonar(s.clone(), SonarEdit::Title("edited-at-leaf".into())).await.unwrap()
+        core.edit_sonar(s.clone(), SonarEdit::Title("edited-at-leaf".into()))
+            .await
+            .unwrap()
     };
     assert_eq!(edited.title(), "edited-at-leaf");
 
@@ -143,7 +163,11 @@ async fn edit_forwards_upward_and_reflects_back_down() {
         let core = root.lock().await;
         core.get_sonar(&s).await.unwrap()
     };
-    assert_eq!(on_root.title(), "edited-at-leaf", "owner reflects the forwarded edit");
+    assert_eq!(
+        on_root.title(),
+        "edited-at-leaf",
+        "owner reflects the forwarded edit"
+    );
 }
 
 #[tokio::test]
@@ -181,7 +205,10 @@ async fn diamond_dedups_to_a_single_copy() {
     let leaf_core = leaf.lock().await;
     let sonars = leaf_core.query_sonars(&Query::All).await.unwrap();
     let copies = sonars.iter().filter(|x| x.id() == &s).count();
-    assert_eq!(copies, 1, "root's sonar reaches leaf via two paths but dedups to one");
+    assert_eq!(
+        copies, 1,
+        "root's sonar reaches leaf via two paths but dedups to one"
+    );
 }
 
 #[tokio::test]
@@ -198,7 +225,9 @@ async fn diamond_routes_to_root_via_both_arms() {
     converge(&[&root, &a, &b, &leaf], 5).await;
     let edited = {
         let core = leaf.lock().await;
-        core.edit_sonar(s.clone(), SonarEdit::Title("via-diamond".into())).await.unwrap()
+        core.edit_sonar(s.clone(), SonarEdit::Title("via-diamond".into()))
+            .await
+            .unwrap()
     };
     assert_eq!(edited.title(), "via-diamond");
 }
@@ -214,11 +243,19 @@ async fn cycle_is_rejected_by_discovery() {
     let b = server("b");
     {
         let mut ga = a.lock().await;
-        ga.add_upstream(Upstream::new(oid("b"), TTL, Box::new(CoreTransport::new(b.clone()))));
+        ga.add_upstream(Upstream::new(
+            oid("b"),
+            TTL,
+            Box::new(CoreTransport::new(b.clone())),
+        ));
     }
     {
         let mut gb = b.lock().await;
-        gb.add_upstream(Upstream::new(oid("a"), TTL, Box::new(CoreTransport::new(a.clone()))));
+        gb.add_upstream(Upstream::new(
+            oid("a"),
+            TTL,
+            Box::new(CoreTransport::new(a.clone())),
+        ));
     }
 
     // Distance-vector discovery (origin-discovery.md): the loop surfaces once a
@@ -259,7 +296,10 @@ async fn broken_link_surfaces_an_error() {
         let core = leaf.lock().await;
         core.refresh(&oid("root")).await
     };
-    assert!(matches!(res, Err(Error::Transport(_))), "a dead link must report a transport error");
+    assert!(
+        matches!(res, Err(Error::Transport(_))),
+        "a dead link must report a transport error"
+    );
 
     // Restore: refresh works again.
     link.set_connected(true);
@@ -285,5 +325,8 @@ async fn broken_link_does_not_lose_already_synced_data() {
         let core = leaf.lock().await;
         core.refresh(&oid("root")).await
     };
-    assert!(all_ids(&leaf).await.contains(&s), "outage must not drop already-synced data");
+    assert!(
+        all_ids(&leaf).await.contains(&s),
+        "outage must not drop already-synced data"
+    );
 }

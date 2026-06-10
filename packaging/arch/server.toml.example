@@ -1,0 +1,25 @@
+origin = "home"
+refresh_seconds = 60
+
+[database]
+path = "/var/lib/sonar/sonar.sqlite"
+
+[user_server]
+bind = "127.0.0.1"
+port = 8080
+api_keys = [
+  { name = "local-cli", key = "change-me-user-api-key" },
+]
+
+[upstream_server]
+bind = "127.0.0.1"
+port = 8081
+api_keys = [
+  { name = "downstream-node", key = "change-me-upstream-api-key" },
+]
+
+# [[upstreams]]
+# origin = "root"
+# url = "https://root.example.net"
+# api_key = "key-accepted-by-root-upstream-server"
+# ttl_seconds = 60

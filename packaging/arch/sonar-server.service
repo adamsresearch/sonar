@@ -1,0 +1,23 @@
+[Unit]
+Description=Sonar server
+Documentation=file:/usr/share/doc/sonar/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=sonar
+Group=sonar
+ExecStart=/usr/bin/sonar-server /etc/sonar/server.toml
+Restart=on-failure
+RestartSec=5s
+StateDirectory=sonar
+ConfigurationDirectory=sonar
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/sonar
+
+[Install]
+WantedBy=multi-user.target

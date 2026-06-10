@@ -21,12 +21,18 @@ pub(crate) fn oid(s: &str) -> OriginId {
 
 /// A `SonarId` in `origin` with local number `n`.
 pub(crate) fn sid(origin: &str, n: u64) -> SonarId {
-    SonarId { origin: oid(origin), inner: n }
+    SonarId {
+        origin: oid(origin),
+        inner: n,
+    }
 }
 
 /// An `AreaId` in `origin` with local number `n`.
 pub(crate) fn aid(origin: &str, n: u64) -> AreaId {
-    AreaId { origin: oid(origin), inner: n }
+    AreaId {
+        origin: oid(origin),
+        inner: n,
+    }
 }
 
 /// A fixed `Timestamp` `secs` after the Unix epoch (deterministic, no clock).

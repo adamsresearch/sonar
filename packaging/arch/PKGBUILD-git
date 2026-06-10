@@ -1,0 +1,70 @@
+# Maintainer: Joseph Shetaye
+
+pkgbase=sonar-git
+pkgname=('sonar-cli-git' 'sonar-server-git')
+pkgver=0.1.0.r0.g0000000
+pkgrel=1
+pkgdesc='Work-in-progress task management system'
+arch=('x86_64')
+url='https://github.com/adamsresearch/sonar'
+license=('AGPL-3.0-or-later')
+depends=('gcc-libs' 'glibc')
+makedepends=('cargo' 'git')
+source=("$pkgbase::git+$url.git")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "$pkgbase"
+  git describe --long --tags --abbrev=7 2>/dev/null \
+    | sed 's/^v//;s/\([^-]*-g\)/r\1/;s/-/./g' \
+    || printf '0.0.0.r%s.g%s' \
+      "$(git rev-list --count HEAD)" \
+      "$(git rev-parse --short=7 HEAD)"
+}
+
+prepare() {
+  cd "$pkgbase"
+  cargo fetch --locked
+}
+
+build() {
+  cd "$pkgbase"
+  cargo build --frozen --release --workspace
+}
+
+check() {
+  cd "$pkgbase"
+  cargo test --frozen --workspace
+}
+
+package_sonar-cli-git() {
+  pkgdesc='Command-line client for Sonar'
+  provides=('sonar-cli')
+  conflicts=('sonar-cli')
+
+  cd "$pkgbase"
+  install -Dm755 target/release/sonar-cli "$pkgdir/usr/bin/sonar"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/sonar/README.md"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/sonar-cli-git/LICENSE"
+  install -Dm644 packaging/arch/cli.toml.example \
+    "$pkgdir/usr/share/doc/sonar/cli.toml.example"
+}
+
+package_sonar-server-git() {
+  pkgdesc='Server daemon for Sonar'
+  provides=('sonar-server')
+  conflicts=('sonar-server')
+
+  cd "$pkgbase"
+  install -Dm755 target/release/sonar-server "$pkgdir/usr/bin/sonar-server"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/sonar/README.md"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/sonar-server-git/LICENSE"
+  install -Dm644 packaging/arch/server.toml.example \
+    "$pkgdir/usr/share/doc/sonar/server.toml.example"
+  install -Dm644 packaging/arch/sonar-server.service \
+    "$pkgdir/usr/lib/systemd/system/sonar-server.service"
+  install -Dm644 packaging/arch/sonar-server.sysusers \
+    "$pkgdir/usr/lib/sysusers.d/sonar-server.conf"
+  install -Dm644 packaging/arch/sonar-server.tmpfiles \
+    "$pkgdir/usr/lib/tmpfiles.d/sonar-server.conf"
+}

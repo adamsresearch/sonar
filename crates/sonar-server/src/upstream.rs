@@ -12,10 +12,18 @@ use crate::error::Result;
 use crate::transport::Transport;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Blocker { pub blocker: SonarId, pub blocked: SonarId, pub created_on: Timestamp }
+pub(crate) struct Blocker {
+    pub blocker: SonarId,
+    pub blocked: SonarId,
+    pub created_on: Timestamp,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Related { pub a: SonarId, pub b: SonarId, pub created_on: Timestamp }
+pub(crate) struct Related {
+    pub a: SonarId,
+    pub b: SonarId,
+    pub created_on: Timestamp,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Snapshot {
@@ -27,7 +35,7 @@ pub(crate) struct Snapshot {
 
     // For edges, created_on is used for dirty tracking bc they cannot be edited
     pub blockers: Vec<Blocker>,
-    pub relations: Vec<Related>
+    pub relations: Vec<Related>,
 }
 
 /// A server's handle on one upstream. Owns the connection-level bookkeeping —
@@ -128,7 +136,9 @@ mod tests {
     /// A connected stub whose `forward` always succeeds with a dummy sonar.
     fn stub() -> Arc<StubTransport> {
         Arc::new(StubTransport::new(empty_snapshot(), Vec::new(), |_edit| {
-            Ok(EditOutcome::Sonar(SonarBuilder::new(sid("o", 1), aid("o", 1)).build()))
+            Ok(EditOutcome::Sonar(
+                SonarBuilder::new(sid("o", 1), aid("o", 1)).build(),
+            ))
         }))
     }
 
@@ -162,7 +172,11 @@ mod tests {
         let out = up.forward(&edit).await.unwrap();
         assert!(matches!(out, EditOutcome::Sonar(_)));
         assert!(up.is_dirty(), "a forwarded edit marks the upstream dirty");
-        assert_eq!(t.forwarded.lock().unwrap().len(), 1, "the edit reached the transport");
+        assert_eq!(
+            t.forwarded.lock().unwrap().len(),
+            1,
+            "the edit reached the transport"
+        );
     }
 
     #[tokio::test]
@@ -176,15 +190,30 @@ mod tests {
     #[tokio::test]
     async fn discover_populates_routing_table() {
         let origins = vec![
-            Origin { id: oid("root"), upstreams: Vec::new() },
-            Origin { id: oid("mid"), upstreams: vec![oid("root")] },
+            Origin {
+                id: oid("root"),
+                upstreams: Vec::new(),
+            },
+            Origin {
+                id: oid("mid"),
+                upstreams: vec![oid("root")],
+            },
         ];
-        let t = Arc::new(StubTransport::new(empty_snapshot(), origins.clone(), |_e| {
-            Ok(EditOutcome::Sonar(SonarBuilder::new(sid("o", 1), aid("o", 1)).build()))
-        }));
+        let t = Arc::new(StubTransport::new(
+            empty_snapshot(),
+            origins.clone(),
+            |_e| {
+                Ok(EditOutcome::Sonar(
+                    SonarBuilder::new(sid("o", 1), aid("o", 1)).build(),
+                ))
+            },
+        ));
         let up = upstream_with("mid", t);
 
-        assert!(!up.is_routable(&oid("root")), "nothing routable before discovery");
+        assert!(
+            !up.is_routable(&oid("root")),
+            "nothing routable before discovery"
+        );
         let got = up.discover(true).await.unwrap();
         assert_eq!(got, origins);
         assert!(up.is_routable(&oid("root")));

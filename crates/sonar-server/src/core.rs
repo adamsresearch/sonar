@@ -1,5 +1,4 @@
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -13,12 +12,32 @@ use crate::db::Database;
 use crate::error::{Error, Result};
 use crate::upstream::{Snapshot, Upstream};
 
+const ID_ALLOC_ATTEMPTS: usize = 16;
+
 /// A node in the discovered ancestry graph: an origin and the origins it
 /// mirrors directly. Carrying the parent set (not just the id) makes discovery
 /// a path-vector protocol — a server detects a cycle by finding its own origin
 /// reachable through an upstream (see docs/llm/origin-discovery.md).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Origin { pub id: OriginId, pub upstreams: Vec<OriginId> }
+pub(crate) struct Origin {
+    pub id: OriginId,
+    pub upstreams: Vec<OriginId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct UpstreamStatus {
+    pub origin: OriginId,
+    pub dirty: bool,
+    pub last_refresh: Option<Timestamp>,
+    pub ttl_seconds: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SyncStatus {
+    pub origin: OriginId,
+    pub published: Vec<Origin>,
+    pub upstreams: Vec<UpstreamStatus>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum SonarEdit {
@@ -35,19 +54,19 @@ pub(crate) enum SonarEdit {
     /// Sonar is blocked by this sonar
     Block(SonarId),
     /// Sonar is no longer blocked by this sonar
-    Unblock(SonarId)
+    Unblock(SonarId),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum AreaEdit {
     Name(String),
-    Parent(Option<AreaId>)
+    Parent(Option<AreaId>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Edit {
     Sonar(SonarId, SonarEdit),
-    Area(AreaId, AreaEdit)
+    Area(AreaId, AreaEdit),
 }
 
 /// The resource produced by applying an `Edit`. Edits routed to an upstream
@@ -91,8 +110,6 @@ pub(crate) struct Core {
     /// This server's published reachability set (self ∪ ancestors), refreshed
     /// by `discover` and served one-hop to descendants via `serve_discover`.
     published: Mutex<Vec<Origin>>,
-    /// Monotonic counter for minting local resource ids.
-    counter: AtomicU64,
 }
 
 fn edit_owner(edit: &Edit) -> &OriginId {
@@ -110,7 +127,9 @@ fn check_dates(
 ) -> Result<()> {
     let seq: Vec<Timestamp> = [show, doo, due].into_iter().flatten().collect();
     if seq.windows(2).any(|w| w[0] > w[1]) {
-        return Err(Error::Invalid("show/do/due must be in increasing order".into()));
+        return Err(Error::Invalid(
+            "show/do/due must be in increasing order".into(),
+        ));
     }
     Ok(())
 }
@@ -122,7 +141,8 @@ fn bumped(prev: Timestamp) -> Timestamp {
     if now > prev {
         now
     } else {
-        prev.checked_add(SignedDuration::from_nanos(1)).unwrap_or(prev)
+        prev.checked_add(SignedDuration::from_nanos(1))
+            .unwrap_or(prev)
     }
 }
 
@@ -133,13 +153,12 @@ impl Core {
             db,
             upstreams,
             published: Mutex::new(Vec::new()),
-            counter: AtomicU64::new(1),
         }
     }
 
     pub(crate) async fn create_sonar(&self, draft: NewSonar) -> Result<Sonar> {
         check_dates(draft.show_on, draft.do_on, draft.due_on)?;
-        let id = SonarId { origin: self.origin.clone(), inner: self.mint() };
+        let id = self.mint_sonar_id().await?;
         let now = Timestamp::now();
         let sonar = Sonar::new(
             id,
@@ -177,7 +196,7 @@ impl Core {
     }
 
     pub(crate) async fn create_area(&self, draft: NewArea) -> Result<Area> {
-        let id = AreaId { origin: self.origin.clone(), inner: self.mint() };
+        let id = self.mint_area_id().await?;
         let now = Timestamp::now();
         let area = Area::new(id, draft.parent, draft.name, now, now, None);
         self.db.put_area(area.clone()).await?;
@@ -197,6 +216,27 @@ impl Core {
 
     pub(crate) async fn query_areas(&self, query: &AreaQuery) -> Result<Vec<Area>> {
         self.db.query_areas(query).await
+    }
+
+    pub(crate) async fn healthcheck_storage(&self) -> Result<()> {
+        self.db.healthcheck().await
+    }
+
+    pub(crate) fn sync_status(&self) -> SyncStatus {
+        SyncStatus {
+            origin: self.origin.clone(),
+            published: self.published.lock().unwrap().clone(),
+            upstreams: self
+                .upstreams
+                .iter()
+                .map(|up| UpstreamStatus {
+                    origin: up.origin().clone(),
+                    dirty: up.is_dirty(),
+                    last_refresh: up.last_refresh(),
+                    ttl_seconds: up.ttl().as_secs(),
+                })
+                .collect(),
+        }
     }
 
     /// Run origin discovery across all upstreams (periodic tick, or on bad cache case see
@@ -233,7 +273,9 @@ impl Core {
             .iter()
             .find(|u| u.origin() == origin)
             .ok_or_else(|| Error::UnknownUpstream(origin.clone()))?;
-        let since = up.last_refresh().unwrap_or_else(|| Timestamp::from_second(0).unwrap());
+        let since = up
+            .last_refresh()
+            .unwrap_or_else(|| Timestamp::from_second(0).unwrap());
         let snap = up.snapshot(since).await?;
         for area in snap.areas {
             self.db.put_area(area).await?;
@@ -314,8 +356,18 @@ impl Core {
                 }
                 check_dates(show_on, do_on, due_on)?;
                 let updated = Sonar::new(
-                    id, area, parent, title, description, cur.created_on(), now, show_on,
-                    do_on, due_on, state, history,
+                    id,
+                    area,
+                    parent,
+                    title,
+                    description,
+                    cur.created_on(),
+                    now,
+                    show_on,
+                    do_on,
+                    due_on,
+                    state,
+                    history,
                 );
                 self.db.put_sonar(updated.clone()).await?;
                 Ok(EditOutcome::Sonar(updated))
@@ -329,16 +381,39 @@ impl Core {
                     AreaEdit::Name(n) => name = n,
                     AreaEdit::Parent(p) => parent = p,
                 }
-                let updated =
-                    Area::new(id, parent, name, cur.created_on(), now, cur.archived_on());
+                let updated = Area::new(id, parent, name, cur.created_on(), now, cur.archived_on());
                 self.db.put_area(updated.clone()).await?;
                 Ok(EditOutcome::Area(updated))
             }
         }
     }
 
-    fn mint(&self) -> u64 {
-        self.counter.fetch_add(1, Ordering::SeqCst)
+    async fn mint_sonar_id(&self) -> Result<SonarId> {
+        for _ in 0..ID_ALLOC_ATTEMPTS {
+            let id = SonarId {
+                origin: self.origin.clone(),
+                inner: random_inner(),
+            };
+            if !self.db.contains_sonar(&id).await? {
+                return Ok(id);
+            }
+        }
+        Err(Error::Storage(
+            "failed to allocate a unique sonar id".into(),
+        ))
+    }
+
+    async fn mint_area_id(&self) -> Result<AreaId> {
+        for _ in 0..ID_ALLOC_ATTEMPTS {
+            let id = AreaId {
+                origin: self.origin.clone(),
+                inner: random_inner(),
+            };
+            if !self.db.contains_area(&id).await? {
+                return Ok(id);
+            }
+        }
+        Err(Error::Storage("failed to allocate a unique area id".into()))
     }
 
     // ----- Upstream-facing service surface -----
@@ -380,6 +455,15 @@ impl Core {
     }
 }
 
+fn random_inner() -> u64 {
+    loop {
+        let inner = rand::random::<u64>();
+        if inner != 0 {
+            return inner;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -398,7 +482,14 @@ mod tests {
     }
 
     async fn area(c: &Core, name: &str) -> AreaId {
-        c.create_area(NewArea { parent: None, name: name.into() }).await.unwrap().id().clone()
+        c.create_area(NewArea {
+            parent: None,
+            name: name.into(),
+        })
+        .await
+        .unwrap()
+        .id()
+        .clone()
     }
 
     async fn sonar(c: &Core, area: &AreaId, title: &str) -> Sonar {
@@ -420,7 +511,12 @@ mod tests {
         let c = core();
         let a = area(&c, "inbox").await;
         let s = sonar(&c, &a, "task").await;
-        assert_eq!(s.id().origin, oid("home"), "minted with this server's origin");
+        assert_eq!(
+            s.id().origin,
+            oid("home"),
+            "minted with this server's origin"
+        );
+        assert_ne!(s.id().inner, 0, "minted ids are nonzero");
         assert_eq!(s.title(), "task");
         assert_eq!(s.state(), &SonarState::Open(SonarOpenSubstate::Inactive));
         assert_eq!(c.get_sonar(s.id()).await.unwrap(), s);
@@ -429,7 +525,10 @@ mod tests {
     #[tokio::test]
     async fn get_missing_sonar_is_not_found() {
         let c = core();
-        assert!(matches!(c.get_sonar(&sid("home", 1)).await, Err(Error::SonarNotFound(_))));
+        assert!(matches!(
+            c.get_sonar(&sid("home", 0)).await,
+            Err(Error::SonarNotFound(_))
+        ));
     }
 
     #[tokio::test]
@@ -437,7 +536,10 @@ mod tests {
         let c = core();
         let a = area(&c, "inbox").await;
         let s = sonar(&c, &a, "old").await;
-        let edited = c.edit_sonar(s.id().clone(), SonarEdit::Title("new".into())).await.unwrap();
+        let edited = c
+            .edit_sonar(s.id().clone(), SonarEdit::Title("new".into()))
+            .await
+            .unwrap();
         assert_eq!(edited.title(), "new");
         assert!(edited.updated_on() >= s.updated_on());
     }
@@ -448,7 +550,10 @@ mod tests {
         let a = area(&c, "inbox").await;
         let s = sonar(&c, &a, "task").await;
         let done = SonarState::Closed(SonarClosedSubstate::Complete);
-        let edited = c.edit_sonar(s.id().clone(), SonarEdit::State(done.clone())).await.unwrap();
+        let edited = c
+            .edit_sonar(s.id().clone(), SonarEdit::State(done.clone()))
+            .await
+            .unwrap();
         assert_eq!(edited.state(), &done);
         assert!(!edited.history().is_empty(), "state changes append history");
     }
@@ -459,18 +564,31 @@ mod tests {
         let c = core();
         let a = area(&c, "inbox").await;
         let s = sonar(&c, &a, "task").await;
-        c.edit_sonar(s.id().clone(), SonarEdit::ShowOn(Some(ts(300)))).await.unwrap();
-        let res = c.edit_sonar(s.id().clone(), SonarEdit::DueOn(Some(ts(100)))).await;
+        c.edit_sonar(s.id().clone(), SonarEdit::ShowOn(Some(ts(300))))
+            .await
+            .unwrap();
+        let res = c
+            .edit_sonar(s.id().clone(), SonarEdit::DueOn(Some(ts(100))))
+            .await;
         assert!(matches!(res, Err(Error::Invalid(_))));
     }
 
     #[tokio::test]
     async fn create_and_edit_area() {
         let c = core();
-        let a = c.create_area(NewArea { parent: None, name: "home".into() }).await.unwrap();
+        let a = c
+            .create_area(NewArea {
+                parent: None,
+                name: "home".into(),
+            })
+            .await
+            .unwrap();
         assert_eq!(a.id().origin, oid("home"));
-        let renamed =
-            c.edit_area(a.id().clone(), AreaEdit::Name("house".into())).await.unwrap();
+        assert_ne!(a.id().inner, 0, "minted ids are nonzero");
+        let renamed = c
+            .edit_area(a.id().clone(), AreaEdit::Name("house".into()))
+            .await
+            .unwrap();
         assert_eq!(renamed.name(), "house");
         assert_eq!(c.get_area(a.id()).await.unwrap(), renamed);
     }
@@ -500,7 +618,9 @@ mod tests {
         let x = sonar(&c, &a, "x").await;
         let y = sonar(&c, &a, "y").await;
         // x is blocked by y.
-        c.edit_sonar(x.id().clone(), SonarEdit::Block(y.id().clone())).await.unwrap();
+        c.edit_sonar(x.id().clone(), SonarEdit::Block(y.id().clone()))
+            .await
+            .unwrap();
         let blocked = c
             .query_sonars(&Query::Predicate(SonarPredicate::Rel(RelMatch::IsBlocked)))
             .await

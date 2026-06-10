@@ -64,26 +64,70 @@ impl<T: Transport + ?Sized> Transport for Arc<T> {
 pub(crate) struct HttpTransport {
     client: reqwest::Client,
     base_url: String,
+    api_key: Option<String>,
 }
 
 impl HttpTransport {
-    pub(crate) fn new(base_url: String) -> Self {
-        Self { client: reqwest::Client::new(), base_url }
+    pub(crate) fn new(base_url: String, api_key: Option<String>) -> Self {
+        Self {
+            client: reqwest::Client::new(),
+            base_url: base_url.trim_end_matches('/').to_string(),
+            api_key,
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{}", self.base_url, path)
+    }
+
+    fn authenticate(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match &self.api_key {
+            Some(api_key) => request.bearer_auth(api_key),
+            None => request,
+        }
     }
 }
 
 #[async_trait]
 impl Transport for HttpTransport {
     async fn snapshot(&self, since: Timestamp) -> Result<Snapshot> {
-        todo!()
+        self.authenticate(
+            self.client
+                .get(self.url(&format!("/upstream/v1/snapshot?since={since}"))),
+        )
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await
+        .map_err(Error::Upstream)
     }
 
     async fn forward(&self, edit: &Edit) -> Result<EditOutcome> {
-        todo!()
+        self.authenticate(
+            self.client
+                .post(self.url("/upstream/v1/forward"))
+                .json(edit),
+        )
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await
+        .map_err(Error::Upstream)
     }
 
     async fn discover(&self, cached: bool) -> Result<Vec<Origin>> {
-        todo!()
+        self.authenticate(
+            self.client
+                .get(self.url(&format!("/upstream/v1/discover?cached={cached}"))),
+        )
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await
+        .map_err(Error::Upstream)
     }
 }
 
@@ -175,7 +219,10 @@ pub(crate) struct CoreTransport {
 
 impl CoreTransport {
     pub(crate) fn new(remote: Arc<AsyncMutex<Core>>) -> Self {
-        Self { remote, up: Arc::new(AtomicBool::new(true)) }
+        Self {
+            remote,
+            up: Arc::new(AtomicBool::new(true)),
+        }
     }
 
     /// Cut (`false`) or restore (`true`) the simulated link.

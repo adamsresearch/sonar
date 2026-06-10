@@ -118,14 +118,28 @@ impl Database {
             .max_connections(1)
             .connect_lazy(&url)
             .map_err(stor)?;
-        Ok(Database { pool, schema: tokio::sync::OnceCell::new() })
+        Ok(Database {
+            pool,
+            schema: tokio::sync::OnceCell::new(),
+        })
+    }
+
+    pub(crate) async fn healthcheck(&self) -> Result<()> {
+        sqlx::query("SELECT 1")
+            .execute(self.pool().await?)
+            .await
+            .map_err(stor)?;
+        Ok(())
     }
 
     /// The connection pool, ensuring the schema has been created exactly once.
     async fn pool(&self) -> Result<&SqlitePool> {
         self.schema
             .get_or_try_init(|| async {
-                sqlx::raw_sql(SCHEMA).execute(&self.pool).await.map_err(stor)?;
+                sqlx::raw_sql(SCHEMA)
+                    .execute(&self.pool)
+                    .await
+                    .map_err(stor)?;
                 Ok::<(), Error>(())
             })
             .await?;
@@ -229,13 +243,29 @@ impl Database {
         }
     }
 
+    pub(crate) async fn contains_sonar(&self, id: &SonarId) -> Result<bool> {
+        let pool = self.pool().await?;
+        let row: (i64,) =
+            sqlx::query_as("SELECT EXISTS(SELECT 1 FROM sonars WHERE origin = ? AND local = ?)")
+                .bind(id.origin.as_str())
+                .bind(id.inner as i64)
+                .fetch_one(pool)
+                .await
+                .map_err(stor)?;
+        Ok(row.0 != 0)
+    }
+
     pub(crate) async fn query_sonars(&self, query: &SonarQuery) -> Result<Vec<Sonar>> {
         let pool = self.pool().await?;
         let mut sql = Sql::new();
         let where_clause = translate(query, &mut sql, &sonar_clause);
         let cte = if sql.needs_anc { AREA_ANC_CTE } else { "" };
         let stmt = format!("{cte}SELECT {SONAR_COLS} FROM sonars s WHERE {where_clause}");
-        let rows = sql.bind(sqlx::query(&stmt)).fetch_all(pool).await.map_err(stor)?;
+        let rows = sql
+            .bind(sqlx::query(&stmt))
+            .fetch_all(pool)
+            .await
+            .map_err(stor)?;
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
             out.push(row_to_sonar(pool, &r).await?);
@@ -285,13 +315,29 @@ impl Database {
         }
     }
 
+    pub(crate) async fn contains_area(&self, id: &AreaId) -> Result<bool> {
+        let pool = self.pool().await?;
+        let row: (i64,) =
+            sqlx::query_as("SELECT EXISTS(SELECT 1 FROM areas WHERE origin = ? AND local = ?)")
+                .bind(id.origin.as_str())
+                .bind(id.inner as i64)
+                .fetch_one(pool)
+                .await
+                .map_err(stor)?;
+        Ok(row.0 != 0)
+    }
+
     pub(crate) async fn query_areas(&self, query: &AreaQuery) -> Result<Vec<Area>> {
         let pool = self.pool().await?;
         let mut sql = Sql::new();
         let where_clause = translate(query, &mut sql, &area_clause);
         let cte = if sql.needs_anc { AREA_ANC_CTE } else { "" };
         let stmt = format!("{cte}SELECT {AREA_COLS} FROM areas a WHERE {where_clause}");
-        let rows = sql.bind(sqlx::query(&stmt)).fetch_all(pool).await.map_err(stor)?;
+        let rows = sql
+            .bind(sqlx::query(&stmt))
+            .fetch_all(pool)
+            .await
+            .map_err(stor)?;
         rows.iter().map(row_to_area).collect()
     }
 
@@ -388,10 +434,11 @@ impl Database {
     /// All relation edges, for assembling an upstream snapshot.
     pub(crate) async fn relations(&self) -> Result<Vec<Related>> {
         let pool = self.pool().await?;
-        let rows = sqlx::query("SELECT a_origin, a_inner, b_origin, b_inner, created FROM relations")
-            .fetch_all(pool)
-            .await
-            .map_err(stor)?;
+        let rows =
+            sqlx::query("SELECT a_origin, a_inner, b_origin, b_inner, created FROM relations")
+                .fetch_all(pool)
+                .await
+                .map_err(stor)?;
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
             out.push(Related {
@@ -424,7 +471,10 @@ struct Sql {
 
 impl Sql {
     fn new() -> Self {
-        Sql { params: Vec::new(), needs_anc: false }
+        Sql {
+            params: Vec::new(),
+            needs_anc: false,
+        }
     }
 
     fn text(&mut self, s: &str) {
@@ -542,7 +592,10 @@ fn state_clause(m: &StateMatch, sql: &mut Sql) -> String {
             if xs.is_empty() {
                 return "0".to_string();
             }
-            let parts: Vec<_> = xs.iter().map(|x| format!("({})", state_is(x, sql))).collect();
+            let parts: Vec<_> = xs
+                .iter()
+                .map(|x| format!("({})", state_is(x, sql)))
+                .collect();
             parts.join(" OR ")
         }
         StateMatch::IsOpen => {
@@ -586,11 +639,9 @@ fn rel_clause(m: &RelMatch, sql: &mut Sql) -> String {
             sql.int(id.inner as i64);
             "s.parent_origin = ? AND s.parent_inner = ?".to_string()
         }
-        RelMatch::HasChildren => {
-            "EXISTS (SELECT 1 FROM sonars c WHERE c.parent_origin = s.origin
+        RelMatch::HasChildren => "EXISTS (SELECT 1 FROM sonars c WHERE c.parent_origin = s.origin
                  AND c.parent_inner = s.local)"
-                .to_string()
-        }
+            .to_string(),
         RelMatch::Blocks(t) => {
             sql.text(t.origin.as_str());
             sql.int(t.inner as i64);
@@ -605,11 +656,9 @@ fn rel_clause(m: &RelMatch, sql: &mut Sql) -> String {
                  AND b.blocked_inner = s.local AND b.blocker_origin = ? AND b.blocker_inner = ?)"
                 .to_string()
         }
-        RelMatch::IsBlocked => {
-            "EXISTS (SELECT 1 FROM blockers b WHERE b.blocked_origin = s.origin
+        RelMatch::IsBlocked => "EXISTS (SELECT 1 FROM blockers b WHERE b.blocked_origin = s.origin
                  AND b.blocked_inner = s.local)"
-                .to_string()
-        }
+            .to_string(),
         RelMatch::RelatedTo(o) => {
             sql.text(o.origin.as_str());
             sql.int(o.inner as i64);
@@ -773,7 +822,10 @@ fn from_nanos(n: i64) -> Timestamp {
 fn id_at(r: &SqliteRow, origin: &str, inner: &str) -> Result<SonarId> {
     let o: String = r.try_get(origin).map_err(stor)?;
     let n: i64 = r.try_get(inner).map_err(stor)?;
-    Ok(SonarId { origin: OriginId::new(o), inner: n as u64 })
+    Ok(SonarId {
+        origin: OriginId::new(o),
+        inner: n as u64,
+    })
 }
 
 /// Read an optional `SonarId` from a nullable (origin, local) column pair.
@@ -781,7 +833,10 @@ fn opt_id_at(r: &SqliteRow, origin: &str, inner: &str) -> Result<Option<SonarId>
     let o: Option<String> = r.try_get(origin).map_err(stor)?;
     let n: Option<i64> = r.try_get(inner).map_err(stor)?;
     Ok(match (o, n) {
-        (Some(o), Some(n)) => Some(SonarId { origin: OriginId::new(o), inner: n as u64 }),
+        (Some(o), Some(n)) => Some(SonarId {
+            origin: OriginId::new(o),
+            inner: n as u64,
+        }),
         _ => None,
     })
 }
@@ -789,14 +844,20 @@ fn opt_id_at(r: &SqliteRow, origin: &str, inner: &str) -> Result<Option<SonarId>
 fn area_id_at(r: &SqliteRow, origin: &str, inner: &str) -> Result<AreaId> {
     let o: String = r.try_get(origin).map_err(stor)?;
     let n: i64 = r.try_get(inner).map_err(stor)?;
-    Ok(AreaId { origin: OriginId::new(o), inner: n as u64 })
+    Ok(AreaId {
+        origin: OriginId::new(o),
+        inner: n as u64,
+    })
 }
 
 fn opt_area_id_at(r: &SqliteRow, origin: &str, inner: &str) -> Result<Option<AreaId>> {
     let o: Option<String> = r.try_get(origin).map_err(stor)?;
     let n: Option<i64> = r.try_get(inner).map_err(stor)?;
     Ok(match (o, n) {
-        (Some(o), Some(n)) => Some(AreaId { origin: OriginId::new(o), inner: n as u64 }),
+        (Some(o), Some(n)) => Some(AreaId {
+            origin: OriginId::new(o),
+            inner: n as u64,
+        }),
         _ => None,
     })
 }
@@ -819,7 +880,9 @@ fn decode_state(state: &str, substate: Option<&str>) -> Result<SonarState> {
         ("closed", Some("complete")) => Ok(SonarState::Closed(SonarClosedSubstate::Complete)),
         ("closed", Some("incomplete")) => Ok(SonarState::Closed(SonarClosedSubstate::Incomplete)),
         ("archived", _) => Ok(SonarState::Archived),
-        _ => Err(Error::Storage(format!("invalid state {state:?}/{substate:?}"))),
+        _ => Err(Error::Storage(format!(
+            "invalid state {state:?}/{substate:?}"
+        ))),
     }
 }
 
@@ -851,7 +914,9 @@ mod tests {
     #[tokio::test]
     async fn put_then_get_sonar_roundtrips() {
         let db = mem_db();
-        let s = SonarBuilder::new(sid("o", 1), aid("o", 1)).title("hello").build();
+        let s = SonarBuilder::new(sid("o", 1), aid("o", 1))
+            .title("hello")
+            .build();
         db.put_sonar(s.clone()).await.unwrap();
         assert_eq!(db.get_sonar(s.id()).await.unwrap(), s);
     }
@@ -868,8 +933,14 @@ mod tests {
         // edit-propagation.md: put overwrites only when `updated_on` is newer.
         let db = mem_db();
         let id = sid("o", 1);
-        let v1 = SonarBuilder::new(id.clone(), aid("o", 1)).title("v1").updated(ts(100)).build();
-        let v2 = SonarBuilder::new(id.clone(), aid("o", 1)).title("v2").updated(ts(200)).build();
+        let v1 = SonarBuilder::new(id.clone(), aid("o", 1))
+            .title("v1")
+            .updated(ts(100))
+            .build();
+        let v2 = SonarBuilder::new(id.clone(), aid("o", 1))
+            .title("v2")
+            .updated(ts(200))
+            .build();
 
         db.put_sonar(v1.clone()).await.unwrap();
         db.put_sonar(v2.clone()).await.unwrap();
@@ -877,7 +948,11 @@ mod tests {
 
         // Re-applying the stale version is a no-op.
         db.put_sonar(v1).await.unwrap();
-        assert_eq!(db.get_sonar(&id).await.unwrap().title(), "v2", "stale write rejected");
+        assert_eq!(
+            db.get_sonar(&id).await.unwrap().title(),
+            "v2",
+            "stale write rejected"
+        );
     }
 
     // ----- area CRUD -----
@@ -907,15 +982,24 @@ mod tests {
         db.put_sonar(a.clone()).await.unwrap();
         db.put_sonar(b.clone()).await.unwrap();
         let got = db.query_sonars(&Query::All).await.unwrap();
-        assert_eq!(id_set(&got), HashSet::from([a.id().clone(), b.id().clone()]));
+        assert_eq!(
+            id_set(&got),
+            HashSet::from([a.id().clone(), b.id().clone()])
+        );
     }
 
     #[tokio::test]
     async fn query_title_contains() {
         let db = mem_db();
-        let milk = SonarBuilder::new(sid("o", 1), aid("o", 1)).title("buy milk").build();
-        let eggs = SonarBuilder::new(sid("o", 2), aid("o", 1)).title("buy eggs").build();
-        let call = SonarBuilder::new(sid("o", 3), aid("o", 1)).title("call mom").build();
+        let milk = SonarBuilder::new(sid("o", 1), aid("o", 1))
+            .title("buy milk")
+            .build();
+        let eggs = SonarBuilder::new(sid("o", 2), aid("o", 1))
+            .title("buy eggs")
+            .build();
+        let call = SonarBuilder::new(sid("o", 3), aid("o", 1))
+            .title("call mom")
+            .build();
         for s in [&milk, &eggs, &call] {
             db.put_sonar(s.clone()).await.unwrap();
         }
@@ -929,9 +1013,15 @@ mod tests {
     #[tokio::test]
     async fn query_title_prefix_suffix_exact() {
         let db = mem_db();
-        let milk = SonarBuilder::new(sid("o", 1), aid("o", 1)).title("buy milk").build();
-        let eggs = SonarBuilder::new(sid("o", 2), aid("o", 1)).title("buy eggs").build();
-        let call = SonarBuilder::new(sid("o", 3), aid("o", 1)).title("call mom").build();
+        let milk = SonarBuilder::new(sid("o", 1), aid("o", 1))
+            .title("buy milk")
+            .build();
+        let eggs = SonarBuilder::new(sid("o", 2), aid("o", 1))
+            .title("buy eggs")
+            .build();
+        let call = SonarBuilder::new(sid("o", 3), aid("o", 1))
+            .title("call mom")
+            .build();
         for s in [&milk, &eggs, &call] {
             db.put_sonar(s.clone()).await.unwrap();
         }
@@ -961,8 +1051,9 @@ mod tests {
         let closed = SonarBuilder::new(sid("o", 2), aid("o", 1))
             .state(SonarState::Closed(SonarClosedSubstate::Complete))
             .build();
-        let archived =
-            SonarBuilder::new(sid("o", 3), aid("o", 1)).state(SonarState::Archived).build();
+        let archived = SonarBuilder::new(sid("o", 3), aid("o", 1))
+            .state(SonarState::Archived)
+            .build();
         for s in [&open, &closed, &archived] {
             db.put_sonar(s.clone()).await.unwrap();
         }
@@ -983,9 +1074,11 @@ mod tests {
         // Exact state and OneOf.
         assert_eq!(
             id_set(
-                &db.query_sonars(&q(StateMatch::Is(SonarState::Open(SonarOpenSubstate::Active))))
-                    .await
-                    .unwrap()
+                &db.query_sonars(&q(StateMatch::Is(SonarState::Open(
+                    SonarOpenSubstate::Active
+                ))))
+                .await
+                .unwrap()
             ),
             HashSet::from([open.id().clone()])
         );
@@ -1006,14 +1099,18 @@ mod tests {
     async fn query_boolean_combinators() {
         let db = mem_db();
         let open = SonarState::Open(SonarOpenSubstate::Inactive);
-        let buy_open =
-            SonarBuilder::new(sid("o", 1), aid("o", 1)).title("buy milk").state(open.clone()).build();
+        let buy_open = SonarBuilder::new(sid("o", 1), aid("o", 1))
+            .title("buy milk")
+            .state(open.clone())
+            .build();
         let buy_closed = SonarBuilder::new(sid("o", 2), aid("o", 1))
             .title("buy eggs")
             .state(SonarState::Closed(SonarClosedSubstate::Complete))
             .build();
-        let call_open =
-            SonarBuilder::new(sid("o", 3), aid("o", 1)).title("call mom").state(open.clone()).build();
+        let call_open = SonarBuilder::new(sid("o", 3), aid("o", 1))
+            .title("call mom")
+            .state(open.clone())
+            .build();
         for s in [&buy_open, &buy_closed, &call_open] {
             db.put_sonar(s.clone()).await.unwrap();
         }
@@ -1031,7 +1128,11 @@ mod tests {
         let or = Query::Or(vec![title_buy.clone(), is_open.clone()]);
         assert_eq!(
             id_set(&db.query_sonars(&or).await.unwrap()),
-            HashSet::from([buy_open.id().clone(), buy_closed.id().clone(), call_open.id().clone()])
+            HashSet::from([
+                buy_open.id().clone(),
+                buy_closed.id().clone(),
+                call_open.id().clone()
+            ])
         );
         // NOT
         let not = Query::Not(Box::new(is_open));
@@ -1049,7 +1150,10 @@ mod tests {
         db.put_sonar(home.clone()).await.unwrap();
         db.put_sonar(work.clone()).await.unwrap();
         let q = Query::Predicate(SonarPredicate::Origin(oid("home")));
-        assert_eq!(id_set(&db.query_sonars(&q).await.unwrap()), HashSet::from([home.id().clone()]));
+        assert_eq!(
+            id_set(&db.query_sonars(&q).await.unwrap()),
+            HashSet::from([home.id().clone()])
+        );
     }
 
     #[tokio::test]
@@ -1057,8 +1161,14 @@ mod tests {
         let db = mem_db();
         // area tree root(1) -> child(2) -> grandchild(3)
         let root = AreaBuilder::new(aid("o", 1)).name("root").build();
-        let child = AreaBuilder::new(aid("o", 2)).name("child").parent(aid("o", 1)).build();
-        let grand = AreaBuilder::new(aid("o", 3)).name("grand").parent(aid("o", 2)).build();
+        let child = AreaBuilder::new(aid("o", 2))
+            .name("child")
+            .parent(aid("o", 1))
+            .build();
+        let grand = AreaBuilder::new(aid("o", 3))
+            .name("grand")
+            .parent(aid("o", 2))
+            .build();
         for a in [&root, &child, &grand] {
             db.put_area(a.clone()).await.unwrap();
         }
@@ -1078,15 +1188,23 @@ mod tests {
         let under = Query::Predicate(SonarPredicate::Area(AreaMatch::Under(aid("o", 1))));
         assert_eq!(
             id_set(&db.query_sonars(&under).await.unwrap()),
-            HashSet::from([s_root.id().clone(), s_child.id().clone(), s_grand.id().clone()])
+            HashSet::from([
+                s_root.id().clone(),
+                s_child.id().clone(),
+                s_grand.id().clone()
+            ])
         );
     }
 
     #[tokio::test]
     async fn query_by_date() {
         let db = mem_db();
-        let early = SonarBuilder::new(sid("o", 1), aid("o", 1)).show(ts(100)).build();
-        let late = SonarBuilder::new(sid("o", 2), aid("o", 1)).show(ts(300)).build();
+        let early = SonarBuilder::new(sid("o", 1), aid("o", 1))
+            .show(ts(100))
+            .build();
+        let late = SonarBuilder::new(sid("o", 2), aid("o", 1))
+            .show(ts(300))
+            .build();
         let undated = SonarBuilder::new(sid("o", 3), aid("o", 1)).build();
         for s in [&early, &late, &undated] {
             db.put_sonar(s.clone()).await.unwrap();
@@ -1113,7 +1231,9 @@ mod tests {
     async fn query_by_relations() {
         let db = mem_db();
         let parent = SonarBuilder::new(sid("o", 1), aid("o", 1)).build();
-        let child = SonarBuilder::new(sid("o", 2), aid("o", 1)).parent(sid("o", 1)).build();
+        let child = SonarBuilder::new(sid("o", 2), aid("o", 1))
+            .parent(sid("o", 1))
+            .build();
         let x = SonarBuilder::new(sid("o", 3), aid("o", 1)).build();
         let y = SonarBuilder::new(sid("o", 4), aid("o", 1)).build();
         for s in [&parent, &child, &x, &y] {
@@ -1128,7 +1248,11 @@ mod tests {
             HashSet::from([child.id().clone()])
         );
         assert_eq!(
-            id_set(&db.query_sonars(&q(RelMatch::ParentIs(parent.id().clone()))).await.unwrap()),
+            id_set(
+                &db.query_sonars(&q(RelMatch::ParentIs(parent.id().clone())))
+                    .await
+                    .unwrap()
+            ),
             HashSet::from([child.id().clone()])
         );
         assert_eq!(
@@ -1136,7 +1260,11 @@ mod tests {
             HashSet::from([parent.id().clone()])
         );
         assert_eq!(
-            id_set(&db.query_sonars(&q(RelMatch::RelatedTo(x.id().clone()))).await.unwrap()),
+            id_set(
+                &db.query_sonars(&q(RelMatch::RelatedTo(x.id().clone())))
+                    .await
+                    .unwrap()
+            ),
             HashSet::from([y.id().clone()])
         );
         assert_eq!(
@@ -1144,11 +1272,19 @@ mod tests {
             HashSet::from([x.id().clone()])
         );
         assert_eq!(
-            id_set(&db.query_sonars(&q(RelMatch::IsBlockedBy(y.id().clone()))).await.unwrap()),
+            id_set(
+                &db.query_sonars(&q(RelMatch::IsBlockedBy(y.id().clone())))
+                    .await
+                    .unwrap()
+            ),
             HashSet::from([x.id().clone()])
         );
         assert_eq!(
-            id_set(&db.query_sonars(&q(RelMatch::Blocks(x.id().clone()))).await.unwrap()),
+            id_set(
+                &db.query_sonars(&q(RelMatch::Blocks(x.id().clone())))
+                    .await
+                    .unwrap()
+            ),
             HashSet::from([y.id().clone()])
         );
     }
@@ -1178,9 +1314,15 @@ mod tests {
     async fn query_areas_by_parent_name_archived() {
         let db = mem_db();
         let root = AreaBuilder::new(aid("o", 1)).name("root").build();
-        let child = AreaBuilder::new(aid("o", 2)).name("child").parent(aid("o", 1)).build();
-        let archived =
-            AreaBuilder::new(aid("o", 3)).name("old").parent(aid("o", 1)).archived(ts(50)).build();
+        let child = AreaBuilder::new(aid("o", 2))
+            .name("child")
+            .parent(aid("o", 1))
+            .build();
+        let archived = AreaBuilder::new(aid("o", 3))
+            .name("old")
+            .parent(aid("o", 1))
+            .archived(ts(50))
+            .build();
         for a in [&root, &child, &archived] {
             db.put_area(a.clone()).await.unwrap();
         }
@@ -1190,7 +1332,9 @@ mod tests {
             area_id_set(&db.query_areas(&is_root).await.unwrap()),
             HashSet::from([root.id().clone()])
         );
-        let under_root = Query::Predicate(AreaPredicate::Parent(AreaParentMatch::ParentIs(aid("o", 1))));
+        let under_root = Query::Predicate(AreaPredicate::Parent(AreaParentMatch::ParentIs(aid(
+            "o", 1,
+        ))));
         assert_eq!(
             area_id_set(&db.query_areas(&under_root).await.unwrap()),
             HashSet::from([child.id().clone(), archived.id().clone()])
@@ -1212,8 +1356,14 @@ mod tests {
         let db = mem_db();
         // root(1) -> child(2) -> grand(3)
         let root = AreaBuilder::new(aid("o", 1)).name("root").build();
-        let child = AreaBuilder::new(aid("o", 2)).name("child").parent(aid("o", 1)).build();
-        let grand = AreaBuilder::new(aid("o", 3)).name("grand").parent(aid("o", 2)).build();
+        let child = AreaBuilder::new(aid("o", 2))
+            .name("child")
+            .parent(aid("o", 1))
+            .build();
+        let grand = AreaBuilder::new(aid("o", 3))
+            .name("grand")
+            .parent(aid("o", 2))
+            .build();
         for a in [&root, &child, &grand] {
             db.put_area(a.clone()).await.unwrap();
         }

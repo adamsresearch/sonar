@@ -6,3 +6,6 @@ edition = "2024"
 [dependencies]
 jiff = { version = "0.2.28", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1"

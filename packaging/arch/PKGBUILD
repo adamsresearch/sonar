@@ -1,0 +1,57 @@
+# Maintainer: Joseph Shetaye
+
+pkgbase=sonar
+pkgname=('sonar-cli' 'sonar-server')
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Work-in-progress task management system'
+arch=('x86_64')
+url='https://github.com/adamsresearch/sonar'
+license=('AGPL-3.0-or-later')
+depends=('gcc-libs' 'glibc')
+makedepends=('cargo')
+source=("$pkgbase-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "$pkgbase-$pkgver"
+  cargo fetch --locked
+}
+
+build() {
+  cd "$pkgbase-$pkgver"
+  cargo build --frozen --release --workspace
+}
+
+check() {
+  cd "$pkgbase-$pkgver"
+  cargo test --frozen --workspace
+}
+
+package_sonar-cli() {
+  pkgdesc='Command-line client for Sonar'
+
+  cd "$pkgbase-$pkgver"
+  install -Dm755 target/release/sonar-cli "$pkgdir/usr/bin/sonar"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/sonar/README.md"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/sonar-cli/LICENSE"
+  install -Dm644 packaging/arch/cli.toml.example \
+    "$pkgdir/usr/share/doc/sonar/cli.toml.example"
+}
+
+package_sonar-server() {
+  pkgdesc='Server daemon for Sonar'
+
+  cd "$pkgbase-$pkgver"
+  install -Dm755 target/release/sonar-server "$pkgdir/usr/bin/sonar-server"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/sonar/README.md"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/sonar-server/LICENSE"
+  install -Dm644 packaging/arch/server.toml.example \
+    "$pkgdir/usr/share/doc/sonar/server.toml.example"
+  install -Dm644 packaging/arch/sonar-server.service \
+    "$pkgdir/usr/lib/systemd/system/sonar-server.service"
+  install -Dm644 packaging/arch/sonar-server.sysusers \
+    "$pkgdir/usr/lib/sysusers.d/sonar-server.conf"
+  install -Dm644 packaging/arch/sonar-server.tmpfiles \
+    "$pkgdir/usr/lib/tmpfiles.d/sonar-server.conf"
+}

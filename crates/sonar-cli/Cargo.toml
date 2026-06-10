@@ -4,3 +4,10 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+jiff = { version = "0.2.28", features = ["serde"] }
+reqwest = { version = "0.13.4", features = ["json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sonar-common = { path = "../sonar-common" }
+tokio = { version = "1", features = ["full"] }
+toml = "0.9"
