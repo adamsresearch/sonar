@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use std::env;
 use std::fs;
 use std::net::SocketAddr;
@@ -18,7 +16,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sonar_common::query::{AreaQuery, SonarQuery};
-use sonar_common::{AreaId, OriginId, SonarId};
+use sonar_common::{Id, OriginId};
 use tokio::net::TcpListener;
 
 mod core;
@@ -50,6 +48,9 @@ struct UpstreamConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 struct ApiKeyConfig {
+    /// Operator-facing label for the key; part of the config schema but not
+    /// (yet) surfaced anywhere at runtime.
+    #[allow(dead_code)]
     name: String,
     key: String,
 }
@@ -418,7 +419,7 @@ async fn get_area(
     State(state): State<AppState>,
     Path((origin, inner)): Path<(String, String)>,
 ) -> Result<Json<sonar_common::Area>, ApiError> {
-    let id = path_area_id(origin, inner)?;
+    let id = path_id(origin, inner)?;
     Ok(Json(state.core.get_area(&id).await?))
 }
 
@@ -428,10 +429,7 @@ async fn edit_area(
     Json(edit): Json<AreaEdit>,
 ) -> Result<Json<sonar_common::Area>, ApiError> {
     Ok(Json(
-        state
-            .core
-            .edit_area(path_area_id(origin, inner)?, edit)
-            .await?,
+        state.core.edit_area(path_id(origin, inner)?, edit).await?,
     ))
 }
 
@@ -456,7 +454,7 @@ async fn get_sonar(
     State(state): State<AppState>,
     Path((origin, inner)): Path<(String, String)>,
 ) -> Result<Json<sonar_common::Sonar>, ApiError> {
-    let id = path_sonar_id(origin, inner)?;
+    let id = path_id(origin, inner)?;
     Ok(Json(state.core.get_sonar(&id).await?))
 }
 
@@ -466,31 +464,14 @@ async fn edit_sonar(
     Json(edit): Json<SonarEdit>,
 ) -> Result<Json<sonar_common::Sonar>, ApiError> {
     Ok(Json(
-        state
-            .core
-            .edit_sonar(path_sonar_id(origin, inner)?, edit)
-            .await?,
+        state.core.edit_sonar(path_id(origin, inner)?, edit).await?,
     ))
 }
 
-fn path_area_id(origin: String, inner: String) -> Result<AreaId, ApiError> {
-    Ok(AreaId {
-        origin: OriginId::new(origin),
-        inner: parse_inner_hex(&inner)?,
-    })
-}
-
-fn path_sonar_id(origin: String, inner: String) -> Result<SonarId, ApiError> {
-    Ok(SonarId {
-        origin: OriginId::new(origin),
-        inner: parse_inner_hex(&inner)?,
-    })
-}
-
-fn parse_inner_hex(inner: &str) -> Result<u64, ApiError> {
-    let inner = inner.strip_prefix("0x").unwrap_or(inner);
-    u64::from_str_radix(inner, 16)
-        .map_err(|err| ApiError(Error::Invalid(format!("invalid hex id '{inner}': {err}"))))
+/// Assemble an id (sonar or area, per the inferred kind) from the
+/// `{origin}/{inner}` URL path segments.
+fn path_id<K>(origin: String, inner: String) -> Result<Id<K>, ApiError> {
+    Id::from_parts(origin, &inner).map_err(|err| ApiError(Error::Invalid(err.to_string())))
 }
 
 async fn upstream_discover(
@@ -535,7 +516,7 @@ impl IntoResponse for ApiError {
             }
             Error::Invalid(_) => StatusCode::BAD_REQUEST,
             Error::Upstream(_) | Error::Transport(_) => StatusCode::BAD_GATEWAY,
-            Error::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            Error::Database(_) | Error::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         (
             status,

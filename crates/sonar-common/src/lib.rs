@@ -1,6 +1,12 @@
+use std::fmt;
+use std::marker::PhantomData;
+use std::str::FromStr;
+
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "http")]
+pub mod http;
 pub mod query;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -16,19 +22,104 @@ impl OriginId {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct SonarId {
-    pub origin: OriginId,
-    #[serde(with = "hex_u64")]
-    pub inner: u64,
+impl fmt::Display for OriginId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
+/// Any string is a valid origin (infallible; exists so argument parsers can
+/// accept an `OriginId` directly).
+impl FromStr for OriginId {
+    type Err = std::convert::Infallible;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(OriginId::new(s))
+    }
+}
+
+/// Marker for `Id<SonarKind>` (= `SonarId`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SonarKind {}
+
+/// Marker for `Id<AreaKind>` (= `AreaId`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AreaKind {}
+
+/// A resource id: a resource's own number within its origin. The kind marker
+/// keeps sonar and area ids from being mixed up while sharing one
+/// implementation of construction, parsing, and formatting.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct AreaId {
+pub struct Id<K> {
     pub origin: OriginId,
     #[serde(with = "hex_u64")]
     pub inner: u64,
+    #[serde(skip)]
+    _kind: PhantomData<K>,
 }
+
+pub type SonarId = Id<SonarKind>;
+pub type AreaId = Id<AreaKind>;
+
+impl<K> Id<K> {
+    pub fn new(origin: OriginId, inner: u64) -> Self {
+        Id {
+            origin,
+            inner,
+            _kind: PhantomData,
+        }
+    }
+
+    /// Assemble an id from an origin string and a hex-encoded inner number
+    /// (with or without a `0x` prefix), e.g. from two URL path segments.
+    pub fn from_parts(origin: impl Into<String>, inner_hex: &str) -> Result<Self, ParseIdError> {
+        let origin = origin.into();
+        if origin.is_empty() {
+            return Err(ParseIdError("id origin cannot be empty".to_string()));
+        }
+        let hex = inner_hex.strip_prefix("0x").unwrap_or(inner_hex);
+        let inner = u64::from_str_radix(hex, 16)
+            .map_err(|e| ParseIdError(format!("invalid hex id '{inner_hex}': {e}")))?;
+        Ok(Id::new(OriginId::new(origin), inner))
+    }
+
+    /// The id as URL path segments: `origin/0123456789abcdef`.
+    pub fn path(&self) -> String {
+        format!("{}/{:016x}", self.origin.as_str(), self.inner)
+    }
+}
+
+/// `origin:0123456789abcdef`.
+impl<K> fmt::Display for Id<K> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{:016x}", self.origin.as_str(), self.inner)
+    }
+}
+
+/// Parses `origin:hex` or `origin/hex`, hex with or without a `0x` prefix.
+impl<K> FromStr for Id<K> {
+    type Err = ParseIdError;
+
+    fn from_str(raw: &str) -> Result<Self, ParseIdError> {
+        let Some((origin, inner)) = raw.split_once(':').or_else(|| raw.split_once('/')) else {
+            return Err(ParseIdError(format!(
+                "id '{raw}' must look like origin:inner"
+            )));
+        };
+        Id::from_parts(origin, inner)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseIdError(String);
+
+impl fmt::Display for ParseIdError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ParseIdError {}
 
 mod hex_u64 {
     use std::fmt;
@@ -116,35 +207,77 @@ pub struct Sonar {
 }
 
 impl Sonar {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        id: SonarId,
-        area: AreaId,
-        parent: Option<SonarId>,
-        title: String,
-        description: String,
-        created_on: Timestamp,
-        updated_on: Timestamp,
-        show_on: Option<Timestamp>,
-        do_on: Option<Timestamp>,
-        due_on: Option<Timestamp>,
-        state: SonarState,
-        history: Vec<SonarHistory>,
-    ) -> Self {
+    /// A sonar with the given identity and title. Everything else defaults: no
+    /// parent, empty description, no dates, `Open(Inactive)`, empty history,
+    /// `updated_on == created_on`. Refine with the `with_*` setters.
+    pub fn new(id: SonarId, area: AreaId, title: String, created_on: Timestamp) -> Self {
         Sonar {
             id,
             area,
-            parent,
+            parent: None,
             title,
-            description,
+            description: String::new(),
             created_on,
-            updated_on,
-            show_on,
-            do_on,
-            due_on,
-            state,
-            history,
+            updated_on: created_on,
+            show_on: None,
+            do_on: None,
+            due_on: None,
+            state: SonarState::Open(SonarOpenSubstate::Inactive),
+            history: Vec::new(),
         }
+    }
+
+    pub fn with_area(self, area: AreaId) -> Self {
+        Sonar { area, ..self }
+    }
+
+    pub fn with_parent(self, parent: Option<SonarId>) -> Self {
+        Sonar { parent, ..self }
+    }
+
+    pub fn with_title(self, title: String) -> Self {
+        Sonar { title, ..self }
+    }
+
+    pub fn with_description(self, description: String) -> Self {
+        Sonar {
+            description,
+            ..self
+        }
+    }
+
+    pub fn with_updated_on(self, updated_on: Timestamp) -> Self {
+        Sonar { updated_on, ..self }
+    }
+
+    pub fn with_show_on(self, show_on: Option<Timestamp>) -> Self {
+        Sonar { show_on, ..self }
+    }
+
+    pub fn with_do_on(self, do_on: Option<Timestamp>) -> Self {
+        Sonar { do_on, ..self }
+    }
+
+    pub fn with_due_on(self, due_on: Option<Timestamp>) -> Self {
+        Sonar { due_on, ..self }
+    }
+
+    /// Set the state without recording history (e.g. when decoding a stored
+    /// sonar). For a user-visible transition use `with_state_transition`.
+    pub fn with_state(self, state: SonarState) -> Self {
+        Sonar { state, ..self }
+    }
+
+    /// Record a state transition: appends a history entry and sets the state.
+    pub fn with_state_transition(mut self, to: SonarState, at: Timestamp) -> Self {
+        self.history
+            .push(SonarHistory::new(Some(self.state), to.clone(), at));
+        self.state = to;
+        self
+    }
+
+    pub fn with_history(self, history: Vec<SonarHistory>) -> Self {
+        Sonar { history, ..self }
     }
 
     pub fn id(&self) -> &SonarId {
@@ -224,21 +357,35 @@ pub struct Area {
 }
 
 impl Area {
-    pub fn new(
-        id: AreaId,
-        parent: Option<AreaId>,
-        name: String,
-        created_on: Timestamp,
-        updated_on: Timestamp,
-        archived_on: Option<Timestamp>,
-    ) -> Self {
+    /// An area with the given identity and name. Defaults: no parent, not
+    /// archived, `updated_on == created_on`. Refine with the `with_*` setters.
+    pub fn new(id: AreaId, name: String, created_on: Timestamp) -> Self {
         Area {
             id,
-            parent,
+            parent: None,
             name,
             created_on,
-            updated_on,
+            updated_on: created_on,
+            archived_on: None,
+        }
+    }
+
+    pub fn with_parent(self, parent: Option<AreaId>) -> Self {
+        Area { parent, ..self }
+    }
+
+    pub fn with_name(self, name: String) -> Self {
+        Area { name, ..self }
+    }
+
+    pub fn with_updated_on(self, updated_on: Timestamp) -> Self {
+        Area { updated_on, ..self }
+    }
+
+    pub fn with_archived_on(self, archived_on: Option<Timestamp>) -> Self {
+        Area {
             archived_on,
+            ..self
         }
     }
 
@@ -269,11 +416,19 @@ mod tests {
     use super::{AreaId, OriginId, SonarId};
 
     #[test]
+    fn ids_display_and_parse_roundtrip() {
+        let id = SonarId::new(OriginId::new("home"), 0x2a);
+        assert_eq!(id.to_string(), "home:000000000000002a");
+        assert_eq!("home:000000000000002a".parse::<SonarId>().unwrap(), id);
+        assert_eq!("home/0x2a".parse::<SonarId>().unwrap(), id);
+        assert_eq!(id.path(), "home/000000000000002a");
+        assert!("no-separator".parse::<SonarId>().is_err());
+        assert!(":2a".parse::<SonarId>().is_err());
+    }
+
+    #[test]
     fn ids_serialize_inner_as_fixed_width_hex() {
-        let id = SonarId {
-            origin: OriginId::new("home"),
-            inner: 0x2a,
-        };
+        let id = SonarId::new(OriginId::new("home"), 0x2a);
 
         assert_eq!(
             serde_json::to_value(&id).unwrap(),

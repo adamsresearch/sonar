@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::Path;
 
 use jiff::Timestamp;
@@ -9,8 +10,8 @@ use sonar_common::query::{
     SonarPredicate, SonarQuery, StateMatch, StrMatch,
 };
 use sonar_common::{
-    Area, AreaId, OriginId, Sonar, SonarClosedSubstate, SonarHistory, SonarId, SonarOpenSubstate,
-    SonarState,
+    Area, AreaId, Id, OriginId, Sonar, SonarClosedSubstate, SonarHistory, SonarId,
+    SonarOpenSubstate, SonarState,
 };
 
 use crate::error::{Error, Result};
@@ -116,8 +117,7 @@ impl Database {
         let pool = SqlitePoolOptions::new()
             // Keep a single connection so an in-memory DB persists for this pool.
             .max_connections(1)
-            .connect_lazy(&url)
-            .map_err(stor)?;
+            .connect_lazy(&url)?;
         Ok(Database {
             pool,
             schema: tokio::sync::OnceCell::new(),
@@ -125,10 +125,7 @@ impl Database {
     }
 
     pub(crate) async fn healthcheck(&self) -> Result<()> {
-        sqlx::query("SELECT 1")
-            .execute(self.pool().await?)
-            .await
-            .map_err(stor)?;
+        sqlx::query("SELECT 1").execute(self.pool().await?).await?;
         Ok(())
     }
 
@@ -136,10 +133,7 @@ impl Database {
     async fn pool(&self) -> Result<&SqlitePool> {
         self.schema
             .get_or_try_init(|| async {
-                sqlx::raw_sql(SCHEMA)
-                    .execute(&self.pool)
-                    .await
-                    .map_err(stor)?;
+                sqlx::raw_sql(SCHEMA).execute(&self.pool).await?;
                 Ok::<(), Error>(())
             })
             .await?;
@@ -154,7 +148,7 @@ impl Database {
     pub(crate) async fn put_sonar(&self, sonar: Sonar) -> Result<()> {
         let pool = self.pool().await?;
         let (state, substate) = encode_state(sonar.state());
-        let mut tx = pool.begin().await.map_err(stor)?;
+        let mut tx = pool.begin().await?;
         let res = sqlx::query(
             "INSERT INTO sonars (origin, local, area_origin, area_inner, parent_origin,
                  parent_inner, title, description, created, updated, show_on, do_on, due_on,
@@ -170,11 +164,11 @@ impl Database {
              WHERE excluded.updated > sonars.updated",
         )
         .bind(sonar.id().origin.as_str())
-        .bind(sonar.id().inner as i64)
+        .bind(sonar.id().inner.cast_signed())
         .bind(sonar.area().origin.as_str())
-        .bind(sonar.area().inner as i64)
+        .bind(sonar.area().inner.cast_signed())
         .bind(sonar.parent().map(|p| p.origin.as_str()))
-        .bind(sonar.parent().map(|p| p.inner as i64))
+        .bind(sonar.parent().map(|p| p.inner.cast_signed()))
         .bind(sonar.title())
         .bind(sonar.description())
         .bind(nanos(sonar.created_on()))
@@ -185,16 +179,14 @@ impl Database {
         .bind(state)
         .bind(substate)
         .execute(&mut *tx)
-        .await
-        .map_err(stor)?;
+        .await?;
 
         if res.rows_affected() > 0 {
             sqlx::query("DELETE FROM sonar_history WHERE origin = ? AND local = ?")
                 .bind(sonar.id().origin.as_str())
-                .bind(sonar.id().inner as i64)
+                .bind(sonar.id().inner.cast_signed())
                 .execute(&mut *tx)
-                .await
-                .map_err(stor)?;
+                .await?;
             for (seq, h) in sonar.history().iter().enumerate() {
                 let (to_state, to_substate) = encode_state(h.to_state());
                 let (from_state, from_substate) = match h.from_state() {
@@ -210,7 +202,7 @@ impl Database {
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 )
                 .bind(sonar.id().origin.as_str())
-                .bind(sonar.id().inner as i64)
+                .bind(sonar.id().inner.cast_signed())
                 .bind(seq as i64)
                 .bind(from_state)
                 .bind(from_substate)
@@ -218,12 +210,11 @@ impl Database {
                 .bind(to_substate)
                 .bind(nanos(h.at()))
                 .execute(&mut *tx)
-                .await
-                .map_err(stor)?;
+                .await?;
             }
         }
 
-        tx.commit().await.map_err(stor)?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -233,12 +224,11 @@ impl Database {
             "SELECT {SONAR_COLS} FROM sonars s WHERE s.origin = ? AND s.local = ?"
         ))
         .bind(id.origin.as_str())
-        .bind(id.inner as i64)
+        .bind(id.inner.cast_signed())
         .fetch_optional(pool)
-        .await
-        .map_err(stor)?;
+        .await?;
         match row {
-            Some(r) => row_to_sonar(pool, &r).await,
+            Some(r) => row_to_sonar(&r, load_history(pool, id).await?),
             None => Err(Error::SonarNotFound(id.clone())),
         }
     }
@@ -248,10 +238,9 @@ impl Database {
         let row: (i64,) =
             sqlx::query_as("SELECT EXISTS(SELECT 1 FROM sonars WHERE origin = ? AND local = ?)")
                 .bind(id.origin.as_str())
-                .bind(id.inner as i64)
+                .bind(id.inner.cast_signed())
                 .fetch_one(pool)
-                .await
-                .map_err(stor)?;
+                .await?;
         Ok(row.0 != 0)
     }
 
@@ -261,14 +250,28 @@ impl Database {
         let where_clause = translate(query, &mut sql, &sonar_clause);
         let cte = if sql.needs_anc { AREA_ANC_CTE } else { "" };
         let stmt = format!("{cte}SELECT {SONAR_COLS} FROM sonars s WHERE {where_clause}");
-        let rows = sql
-            .bind(sqlx::query(&stmt))
-            .fetch_all(pool)
-            .await
-            .map_err(stor)?;
+        let rows = sql.bind(sqlx::query(&stmt)).fetch_all(pool).await?;
+
+        // One query for the histories of every matched sonar (same translated
+        // WHERE, bound a second time) rather than one query per row.
+        let hist_stmt = format!(
+            "{cte}SELECT h.origin, h.local, h.from_state, h.from_substate, h.to_state,
+                 h.to_substate, h.at
+             FROM sonar_history h JOIN sonars s ON s.origin = h.origin AND s.local = h.local
+             WHERE {where_clause} ORDER BY h.origin, h.local, h.seq"
+        );
+        let hist_rows = sql.bind(sqlx::query(&hist_stmt)).fetch_all(pool).await?;
+        let mut histories: HashMap<SonarId, Vec<SonarHistory>> = HashMap::new();
+        for r in &hist_rows {
+            let id: SonarId = id_at(r, "origin", "local")?;
+            histories.entry(id).or_default().push(history_at(r)?);
+        }
+
         let mut out = Vec::with_capacity(rows.len());
-        for r in rows {
-            out.push(row_to_sonar(pool, &r).await?);
+        for r in &rows {
+            let id: SonarId = id_at(r, "origin", "local")?;
+            let history = histories.remove(&id).unwrap_or_default();
+            out.push(row_to_sonar(r, history)?);
         }
         Ok(out)
     }
@@ -286,16 +289,15 @@ impl Database {
              WHERE excluded.updated > areas.updated",
         )
         .bind(area.id().origin.as_str())
-        .bind(area.id().inner as i64)
+        .bind(area.id().inner.cast_signed())
         .bind(area.parent().map(|p| p.origin.as_str()))
-        .bind(area.parent().map(|p| p.inner as i64))
+        .bind(area.parent().map(|p| p.inner.cast_signed()))
         .bind(area.name())
         .bind(nanos(area.created_on()))
         .bind(nanos(area.updated_on()))
         .bind(area.archived_on().map(nanos))
         .execute(pool)
-        .await
-        .map_err(stor)?;
+        .await?;
         Ok(())
     }
 
@@ -305,10 +307,9 @@ impl Database {
             "SELECT {AREA_COLS} FROM areas a WHERE a.origin = ? AND a.local = ?"
         ))
         .bind(id.origin.as_str())
-        .bind(id.inner as i64)
+        .bind(id.inner.cast_signed())
         .fetch_optional(pool)
-        .await
-        .map_err(stor)?;
+        .await?;
         match row {
             Some(r) => Ok(row_to_area(&r)?),
             None => Err(Error::AreaNotFound(id.clone())),
@@ -320,10 +321,9 @@ impl Database {
         let row: (i64,) =
             sqlx::query_as("SELECT EXISTS(SELECT 1 FROM areas WHERE origin = ? AND local = ?)")
                 .bind(id.origin.as_str())
-                .bind(id.inner as i64)
+                .bind(id.inner.cast_signed())
                 .fetch_one(pool)
-                .await
-                .map_err(stor)?;
+                .await?;
         Ok(row.0 != 0)
     }
 
@@ -333,11 +333,7 @@ impl Database {
         let where_clause = translate(query, &mut sql, &area_clause);
         let cte = if sql.needs_anc { AREA_ANC_CTE } else { "" };
         let stmt = format!("{cte}SELECT {AREA_COLS} FROM areas a WHERE {where_clause}");
-        let rows = sql
-            .bind(sqlx::query(&stmt))
-            .fetch_all(pool)
-            .await
-            .map_err(stor)?;
+        let rows = sql.bind(sqlx::query(&stmt)).fetch_all(pool).await?;
         rows.iter().map(row_to_area).collect()
     }
 
@@ -349,13 +345,12 @@ impl Database {
              VALUES (?, ?, ?, ?, ?)",
         )
         .bind(lo.origin.as_str())
-        .bind(lo.inner as i64)
+        .bind(lo.inner.cast_signed())
         .bind(hi.origin.as_str())
-        .bind(hi.inner as i64)
+        .bind(hi.inner.cast_signed())
         .bind(nanos(Timestamp::now()))
         .execute(pool)
-        .await
-        .map_err(stor)?;
+        .await?;
         Ok(())
     }
 
@@ -366,12 +361,12 @@ impl Database {
             "DELETE FROM relations WHERE a_origin = ? AND a_inner = ? AND b_origin = ? AND b_inner = ?",
         )
         .bind(lo.origin.as_str())
-        .bind(lo.inner as i64)
+        .bind(lo.inner.cast_signed())
         .bind(hi.origin.as_str())
-        .bind(hi.inner as i64)
+        .bind(hi.inner.cast_signed())
         .execute(pool)
         .await
-        .map_err(stor)?;
+        ?;
         Ok(())
     }
 
@@ -384,13 +379,12 @@ impl Database {
              VALUES (?, ?, ?, ?, ?)",
         )
         .bind(sonar.origin.as_str())
-        .bind(sonar.inner as i64)
+        .bind(sonar.inner.cast_signed())
         .bind(blocked_by.origin.as_str())
-        .bind(blocked_by.inner as i64)
+        .bind(blocked_by.inner.cast_signed())
         .bind(nanos(Timestamp::now()))
         .execute(pool)
-        .await
-        .map_err(stor)?;
+        .await?;
         Ok(())
     }
 
@@ -401,12 +395,11 @@ impl Database {
                  AND blocker_origin = ? AND blocker_inner = ?",
         )
         .bind(sonar.origin.as_str())
-        .bind(sonar.inner as i64)
+        .bind(sonar.inner.cast_signed())
         .bind(blocked_by.origin.as_str())
-        .bind(blocked_by.inner as i64)
+        .bind(blocked_by.inner.cast_signed())
         .execute(pool)
-        .await
-        .map_err(stor)?;
+        .await?;
         Ok(())
     }
 
@@ -418,14 +411,13 @@ impl Database {
              FROM blockers",
         )
         .fetch_all(pool)
-        .await
-        .map_err(stor)?;
+        .await?;
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
             out.push(Blocker {
                 blocked: id_at(&r, "blocked_origin", "blocked_inner")?,
                 blocker: id_at(&r, "blocker_origin", "blocker_inner")?,
-                created_on: from_nanos(r.try_get("created").map_err(stor)?),
+                created_on: from_nanos(r.try_get("created")?),
             });
         }
         Ok(out)
@@ -437,14 +429,13 @@ impl Database {
         let rows =
             sqlx::query("SELECT a_origin, a_inner, b_origin, b_inner, created FROM relations")
                 .fetch_all(pool)
-                .await
-                .map_err(stor)?;
+                .await?;
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
             out.push(Related {
                 a: id_at(&r, "a_origin", "a_inner")?,
                 b: id_at(&r, "b_origin", "b_inner")?,
-                created_on: from_nanos(r.try_get("created").map_err(stor)?),
+                created_on: from_nanos(r.try_get("created")?),
             });
         }
         Ok(out)
@@ -617,13 +608,13 @@ fn sonar_area_clause(m: &AreaMatch, sql: &mut Sql) -> String {
     match m {
         AreaMatch::Is(a) => {
             sql.text(a.origin.as_str());
-            sql.int(a.inner as i64);
+            sql.int(a.inner.cast_signed());
             "s.area_origin = ? AND s.area_inner = ?".to_string()
         }
         AreaMatch::Under(a) => {
             sql.needs_anc = true;
             sql.text(a.origin.as_str());
-            sql.int(a.inner as i64);
+            sql.int(a.inner.cast_signed());
             "EXISTS (SELECT 1 FROM area_anc t WHERE t.origin = s.area_origin
                  AND t.local = s.area_inner AND t.anc_origin = ? AND t.anc_local = ?)"
                 .to_string()
@@ -636,7 +627,7 @@ fn rel_clause(m: &RelMatch, sql: &mut Sql) -> String {
         RelMatch::HasParent => "s.parent_origin IS NOT NULL".to_string(),
         RelMatch::ParentIs(id) => {
             sql.text(id.origin.as_str());
-            sql.int(id.inner as i64);
+            sql.int(id.inner.cast_signed());
             "s.parent_origin = ? AND s.parent_inner = ?".to_string()
         }
         RelMatch::HasChildren => "EXISTS (SELECT 1 FROM sonars c WHERE c.parent_origin = s.origin
@@ -644,14 +635,14 @@ fn rel_clause(m: &RelMatch, sql: &mut Sql) -> String {
             .to_string(),
         RelMatch::Blocks(t) => {
             sql.text(t.origin.as_str());
-            sql.int(t.inner as i64);
+            sql.int(t.inner.cast_signed());
             "EXISTS (SELECT 1 FROM blockers b WHERE b.blocker_origin = s.origin
                  AND b.blocker_inner = s.local AND b.blocked_origin = ? AND b.blocked_inner = ?)"
                 .to_string()
         }
         RelMatch::IsBlockedBy(o) => {
             sql.text(o.origin.as_str());
-            sql.int(o.inner as i64);
+            sql.int(o.inner.cast_signed());
             "EXISTS (SELECT 1 FROM blockers b WHERE b.blocked_origin = s.origin
                  AND b.blocked_inner = s.local AND b.blocker_origin = ? AND b.blocker_inner = ?)"
                 .to_string()
@@ -661,9 +652,9 @@ fn rel_clause(m: &RelMatch, sql: &mut Sql) -> String {
             .to_string(),
         RelMatch::RelatedTo(o) => {
             sql.text(o.origin.as_str());
-            sql.int(o.inner as i64);
+            sql.int(o.inner.cast_signed());
             sql.text(o.origin.as_str());
-            sql.int(o.inner as i64);
+            sql.int(o.inner.cast_signed());
             "EXISTS (SELECT 1 FROM relations r WHERE
                  (r.a_origin = s.origin AND r.a_inner = s.local AND r.b_origin = ? AND r.b_inner = ?)
               OR (r.a_origin = ? AND r.a_inner = ? AND r.b_origin = s.origin AND r.b_inner = s.local))"
@@ -697,13 +688,13 @@ fn area_parent_clause(m: &AreaParentMatch, sql: &mut Sql) -> String {
         AreaParentMatch::HasParent => "a.parent_origin IS NOT NULL".to_string(),
         AreaParentMatch::ParentIs(id) => {
             sql.text(id.origin.as_str());
-            sql.int(id.inner as i64);
+            sql.int(id.inner.cast_signed());
             "a.parent_origin = ? AND a.parent_inner = ?".to_string()
         }
         AreaParentMatch::Under(id) => {
             sql.needs_anc = true;
             sql.text(id.origin.as_str());
-            sql.int(id.inner as i64);
+            sql.int(id.inner.cast_signed());
             // Strict ancestry: `id` is an ancestor of `a`, but not `a` itself.
             "EXISTS (SELECT 1 FROM area_anc t WHERE t.origin = a.origin AND t.local = a.local
                  AND t.anc_origin = ? AND t.anc_local = ?
@@ -729,86 +720,74 @@ fn area_clause(p: &AreaPredicate, sql: &mut Sql) -> String {
 
 // ----- row decoding -----
 
-async fn row_to_sonar(pool: &SqlitePool, r: &SqliteRow) -> Result<Sonar> {
-    let id = id_at(r, "origin", "local")?;
-    let area = area_id_at(r, "area_origin", "area_inner")?;
-    let parent = opt_id_at(r, "parent_origin", "parent_inner")?;
-    let title: String = r.try_get("title").map_err(stor)?;
-    let description: String = r.try_get("description").map_err(stor)?;
-    let created: i64 = r.try_get("created").map_err(stor)?;
-    let updated: i64 = r.try_get("updated").map_err(stor)?;
-    let show_on: Option<i64> = r.try_get("show_on").map_err(stor)?;
-    let do_on: Option<i64> = r.try_get("do_on").map_err(stor)?;
-    let due_on: Option<i64> = r.try_get("due_on").map_err(stor)?;
-    let state: String = r.try_get("state").map_err(stor)?;
-    let substate: Option<String> = r.try_get("substate").map_err(stor)?;
+fn row_to_sonar(r: &SqliteRow, history: Vec<SonarHistory>) -> Result<Sonar> {
+    let id: SonarId = id_at(r, "origin", "local")?;
+    let area: AreaId = id_at(r, "area_origin", "area_inner")?;
+    let parent: Option<SonarId> = opt_id_at(r, "parent_origin", "parent_inner")?;
+    let title: String = r.try_get("title")?;
+    let description: String = r.try_get("description")?;
+    let created: i64 = r.try_get("created")?;
+    let updated: i64 = r.try_get("updated")?;
+    let show_on: Option<i64> = r.try_get("show_on")?;
+    let do_on: Option<i64> = r.try_get("do_on")?;
+    let due_on: Option<i64> = r.try_get("due_on")?;
+    let state: String = r.try_get("state")?;
+    let substate: Option<String> = r.try_get("substate")?;
     let state = decode_state(&state, substate.as_deref())?;
-    let history = load_history(pool, &id).await?;
-    Ok(Sonar::new(
-        id,
-        area,
-        parent,
-        title,
-        description,
-        from_nanos(created),
-        from_nanos(updated),
-        show_on.map(from_nanos),
-        do_on.map(from_nanos),
-        due_on.map(from_nanos),
-        state,
-        history,
-    ))
+    Ok(Sonar::new(id, area, title, from_nanos(created))
+        .with_parent(parent)
+        .with_description(description)
+        .with_updated_on(from_nanos(updated))
+        .with_show_on(show_on.map(from_nanos))
+        .with_do_on(do_on.map(from_nanos))
+        .with_due_on(due_on.map(from_nanos))
+        .with_state(state)
+        .with_history(history))
 }
 
+/// Decode one `sonar_history` row.
+fn history_at(r: &SqliteRow) -> Result<SonarHistory> {
+    let from_state: Option<String> = r.try_get("from_state")?;
+    let from_substate: Option<String> = r.try_get("from_substate")?;
+    let to_state: String = r.try_get("to_state")?;
+    let to_substate: Option<String> = r.try_get("to_substate")?;
+    let at: i64 = r.try_get("at")?;
+    let from = match from_state {
+        Some(s) => Some(decode_state(&s, from_substate.as_deref())?),
+        None => None,
+    };
+    let to = decode_state(&to_state, to_substate.as_deref())?;
+    Ok(SonarHistory::new(from, to, from_nanos(at)))
+}
+
+/// The full history of a single sonar (for `get_sonar`; `query_sonars` fetches
+/// histories for all matched sonars in one batch instead).
 async fn load_history(pool: &SqlitePool, id: &SonarId) -> Result<Vec<SonarHistory>> {
     let rows = sqlx::query(
         "SELECT from_state, from_substate, to_state, to_substate, at
          FROM sonar_history WHERE origin = ? AND local = ? ORDER BY seq",
     )
     .bind(id.origin.as_str())
-    .bind(id.inner as i64)
+    .bind(id.inner.cast_signed())
     .fetch_all(pool)
-    .await
-    .map_err(stor)?;
-    let mut out = Vec::with_capacity(rows.len());
-    for r in rows {
-        let from_state: Option<String> = r.try_get("from_state").map_err(stor)?;
-        let from_substate: Option<String> = r.try_get("from_substate").map_err(stor)?;
-        let to_state: String = r.try_get("to_state").map_err(stor)?;
-        let to_substate: Option<String> = r.try_get("to_substate").map_err(stor)?;
-        let at: i64 = r.try_get("at").map_err(stor)?;
-        let from = match from_state {
-            Some(s) => Some(decode_state(&s, from_substate.as_deref())?),
-            None => None,
-        };
-        let to = decode_state(&to_state, to_substate.as_deref())?;
-        out.push(SonarHistory::new(from, to, from_nanos(at)));
-    }
-    Ok(out)
+    .await?;
+    rows.iter().map(history_at).collect()
 }
 
 fn row_to_area(r: &SqliteRow) -> Result<Area> {
-    let id = area_id_at(r, "origin", "local")?;
-    let parent = opt_area_id_at(r, "parent_origin", "parent_inner")?;
-    let name: String = r.try_get("name").map_err(stor)?;
-    let created: i64 = r.try_get("created").map_err(stor)?;
-    let updated: i64 = r.try_get("updated").map_err(stor)?;
-    let archived: Option<i64> = r.try_get("archived").map_err(stor)?;
-    Ok(Area::new(
-        id,
-        parent,
-        name,
-        from_nanos(created),
-        from_nanos(updated),
-        archived.map(from_nanos),
-    ))
+    let id: AreaId = id_at(r, "origin", "local")?;
+    let parent: Option<AreaId> = opt_id_at(r, "parent_origin", "parent_inner")?;
+    let name: String = r.try_get("name")?;
+    let created: i64 = r.try_get("created")?;
+    let updated: i64 = r.try_get("updated")?;
+    let archived: Option<i64> = r.try_get("archived")?;
+    Ok(Area::new(id, name, from_nanos(created))
+        .with_parent(parent)
+        .with_updated_on(from_nanos(updated))
+        .with_archived_on(archived.map(from_nanos)))
 }
 
 // ----- helpers -----
-
-fn stor<E: std::fmt::Display>(e: E) -> Error {
-    Error::Storage(e.to_string())
-}
 
 fn nanos(t: Timestamp) -> i64 {
     t.as_nanosecond() as i64
@@ -818,46 +797,20 @@ fn from_nanos(n: i64) -> Timestamp {
     Timestamp::from_nanosecond(n as i128).expect("valid timestamp")
 }
 
-/// Read a `SonarId` from an (origin, local) column pair.
-fn id_at(r: &SqliteRow, origin: &str, inner: &str) -> Result<SonarId> {
-    let o: String = r.try_get(origin).map_err(stor)?;
-    let n: i64 = r.try_get(inner).map_err(stor)?;
-    Ok(SonarId {
-        origin: OriginId::new(o),
-        inner: n as u64,
-    })
+/// Read an `Id` (sonar or area, per the inferred kind) from an
+/// (origin, local) column pair.
+fn id_at<K>(r: &SqliteRow, origin: &str, inner: &str) -> Result<Id<K>> {
+    let o: String = r.try_get(origin)?;
+    let n: i64 = r.try_get(inner)?;
+    Ok(Id::new(OriginId::new(o), n.cast_unsigned()))
 }
 
-/// Read an optional `SonarId` from a nullable (origin, local) column pair.
-fn opt_id_at(r: &SqliteRow, origin: &str, inner: &str) -> Result<Option<SonarId>> {
-    let o: Option<String> = r.try_get(origin).map_err(stor)?;
-    let n: Option<i64> = r.try_get(inner).map_err(stor)?;
+/// Read an optional `Id` from a nullable (origin, local) column pair.
+fn opt_id_at<K>(r: &SqliteRow, origin: &str, inner: &str) -> Result<Option<Id<K>>> {
+    let o: Option<String> = r.try_get(origin)?;
+    let n: Option<i64> = r.try_get(inner)?;
     Ok(match (o, n) {
-        (Some(o), Some(n)) => Some(SonarId {
-            origin: OriginId::new(o),
-            inner: n as u64,
-        }),
-        _ => None,
-    })
-}
-
-fn area_id_at(r: &SqliteRow, origin: &str, inner: &str) -> Result<AreaId> {
-    let o: String = r.try_get(origin).map_err(stor)?;
-    let n: i64 = r.try_get(inner).map_err(stor)?;
-    Ok(AreaId {
-        origin: OriginId::new(o),
-        inner: n as u64,
-    })
-}
-
-fn opt_area_id_at(r: &SqliteRow, origin: &str, inner: &str) -> Result<Option<AreaId>> {
-    let o: Option<String> = r.try_get(origin).map_err(stor)?;
-    let n: Option<i64> = r.try_get(inner).map_err(stor)?;
-    Ok(match (o, n) {
-        (Some(o), Some(n)) => Some(AreaId {
-            origin: OriginId::new(o),
-            inner: n as u64,
-        }),
+        (Some(o), Some(n)) => Some(Id::new(OriginId::new(o), n.cast_unsigned())),
         _ => None,
     })
 }
@@ -953,6 +906,26 @@ mod tests {
             "v2",
             "stale write rejected"
         );
+    }
+
+    #[tokio::test]
+    async fn query_sonars_returns_history() {
+        let db = mem_db();
+        let transitioned = SonarBuilder::new(sid("o", 1), aid("o", 1))
+            .build()
+            .with_state_transition(SonarState::Closed(SonarClosedSubstate::Complete), ts(10));
+        let plain = SonarBuilder::new(sid("o", 2), aid("o", 1)).build();
+        db.put_sonar(transitioned.clone()).await.unwrap();
+        db.put_sonar(plain.clone()).await.unwrap();
+
+        let got = db.query_sonars(&Query::All).await.unwrap();
+        let got_transitioned = got.iter().find(|x| x.id() == transitioned.id()).unwrap();
+        assert_eq!(
+            got_transitioned, &transitioned,
+            "history travels with query"
+        );
+        let got_plain = got.iter().find(|x| x.id() == plain.id()).unwrap();
+        assert!(got_plain.history().is_empty());
     }
 
     // ----- area CRUD -----

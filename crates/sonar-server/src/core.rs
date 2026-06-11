@@ -4,9 +4,7 @@ use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use sonar_common::query::{AreaQuery, Query, SonarQuery};
-use sonar_common::{
-    Area, AreaId, OriginId, Sonar, SonarHistory, SonarId, SonarOpenSubstate, SonarState,
-};
+use sonar_common::{Area, AreaId, OriginId, Sonar, SonarId, SonarState};
 
 use crate::db::Database;
 use crate::error::{Error, Result};
@@ -160,20 +158,12 @@ impl Core {
         check_dates(draft.show_on, draft.do_on, draft.due_on)?;
         let id = self.mint_sonar_id().await?;
         let now = Timestamp::now();
-        let sonar = Sonar::new(
-            id,
-            draft.area,
-            draft.parent,
-            draft.title,
-            draft.description,
-            now,
-            now,
-            draft.show_on,
-            draft.do_on,
-            draft.due_on,
-            SonarState::Open(SonarOpenSubstate::Inactive),
-            Vec::new(),
-        );
+        let sonar = Sonar::new(id, draft.area, draft.title, now)
+            .with_parent(draft.parent)
+            .with_description(draft.description)
+            .with_show_on(draft.show_on)
+            .with_do_on(draft.do_on)
+            .with_due_on(draft.due_on);
         self.db.put_sonar(sonar.clone()).await?;
         Ok(sonar)
     }
@@ -197,8 +187,7 @@ impl Core {
 
     pub(crate) async fn create_area(&self, draft: NewArea) -> Result<Area> {
         let id = self.mint_area_id().await?;
-        let now = Timestamp::now();
-        let area = Area::new(id, draft.parent, draft.name, now, now, None);
+        let area = Area::new(id, draft.name, Timestamp::now()).with_parent(draft.parent);
         self.db.put_area(area.clone()).await?;
         Ok(area)
     }
@@ -294,11 +283,19 @@ impl Core {
     }
 
     /// Refresh every upstream (periodic tick, or when one is marked dirty).
+    /// Every upstream is attempted even when one fails — a dead upstream must
+    /// not starve the others — and the first failure is reported afterwards.
     pub(crate) async fn refresh_all(&self) -> Result<()> {
+        let mut first_err = None;
         for up in &self.upstreams {
-            self.refresh(up.origin()).await?;
+            if let Err(err) = self.refresh(up.origin()).await {
+                first_err.get_or_insert(err);
+            }
         }
-        Ok(())
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     /// Route an edit to the local DB or the owning upstream. Upstream edits
@@ -327,61 +324,50 @@ impl Core {
         match edit {
             Edit::Sonar(id, e) => {
                 let cur = self.db.get_sonar(&id).await?;
-                let mut area = cur.area().clone();
-                let mut parent = cur.parent().cloned();
-                let mut title = cur.title().to_string();
-                let mut description = cur.description().to_string();
-                let mut show_on = cur.show_on();
-                let mut do_on = cur.do_on();
-                let mut due_on = cur.due_on();
-                let mut state = cur.state().clone();
-                let mut history = cur.history().to_vec();
                 let now = bumped(cur.updated_on());
-                match e {
-                    SonarEdit::Title(t) => title = t,
-                    SonarEdit::Description(d) => description = d,
-                    SonarEdit::ShowOn(x) => show_on = x,
-                    SonarEdit::DoOn(x) => do_on = x,
-                    SonarEdit::DueOn(x) => due_on = x,
-                    SonarEdit::Parent(p) => parent = p,
-                    SonarEdit::Area(a) => area = a,
-                    SonarEdit::State(s) => {
-                        history.push(SonarHistory::new(Some(state.clone()), s.clone(), now));
-                        state = s;
+                let updated = match e {
+                    // Edge edits live in their own tables and propagate via
+                    // snapshot edges; the sonar row itself is untouched (no
+                    // `updated_on` bump, or the no-op rewrite would propagate
+                    // as a newer version of the sonar).
+                    SonarEdit::Relate(other) => {
+                        self.db.relate(&id, &other).await?;
+                        return Ok(EditOutcome::Sonar(cur));
                     }
-                    SonarEdit::Relate(other) => self.db.relate(&id, &other).await?,
-                    SonarEdit::Unrelate(other) => self.db.unrelate(&id, &other).await?,
-                    SonarEdit::Block(other) => self.db.block(&id, &other).await?,
-                    SonarEdit::Unblock(other) => self.db.unblock(&id, &other).await?,
+                    SonarEdit::Unrelate(other) => {
+                        self.db.unrelate(&id, &other).await?;
+                        return Ok(EditOutcome::Sonar(cur));
+                    }
+                    SonarEdit::Block(other) => {
+                        self.db.block(&id, &other).await?;
+                        return Ok(EditOutcome::Sonar(cur));
+                    }
+                    SonarEdit::Unblock(other) => {
+                        self.db.unblock(&id, &other).await?;
+                        return Ok(EditOutcome::Sonar(cur));
+                    }
+                    SonarEdit::Title(t) => cur.with_title(t),
+                    SonarEdit::Description(d) => cur.with_description(d),
+                    SonarEdit::ShowOn(x) => cur.with_show_on(x),
+                    SonarEdit::DoOn(x) => cur.with_do_on(x),
+                    SonarEdit::DueOn(x) => cur.with_due_on(x),
+                    SonarEdit::Parent(p) => cur.with_parent(p),
+                    SonarEdit::Area(a) => cur.with_area(a),
+                    SonarEdit::State(s) => cur.with_state_transition(s, now),
                 }
-                check_dates(show_on, do_on, due_on)?;
-                let updated = Sonar::new(
-                    id,
-                    area,
-                    parent,
-                    title,
-                    description,
-                    cur.created_on(),
-                    now,
-                    show_on,
-                    do_on,
-                    due_on,
-                    state,
-                    history,
-                );
+                .with_updated_on(now);
+                check_dates(updated.show_on(), updated.do_on(), updated.due_on())?;
                 self.db.put_sonar(updated.clone()).await?;
                 Ok(EditOutcome::Sonar(updated))
             }
             Edit::Area(id, e) => {
                 let cur = self.db.get_area(&id).await?;
-                let mut parent = cur.parent().cloned();
-                let mut name = cur.name().to_string();
                 let now = bumped(cur.updated_on());
-                match e {
-                    AreaEdit::Name(n) => name = n,
-                    AreaEdit::Parent(p) => parent = p,
+                let updated = match e {
+                    AreaEdit::Name(n) => cur.with_name(n),
+                    AreaEdit::Parent(p) => cur.with_parent(p),
                 }
-                let updated = Area::new(id, parent, name, cur.created_on(), now, cur.archived_on());
+                .with_updated_on(now);
                 self.db.put_area(updated.clone()).await?;
                 Ok(EditOutcome::Area(updated))
             }
@@ -390,10 +376,7 @@ impl Core {
 
     async fn mint_sonar_id(&self) -> Result<SonarId> {
         for _ in 0..ID_ALLOC_ATTEMPTS {
-            let id = SonarId {
-                origin: self.origin.clone(),
-                inner: random_inner(),
-            };
+            let id = SonarId::new(self.origin.clone(), random_inner());
             if !self.db.contains_sonar(&id).await? {
                 return Ok(id);
             }
@@ -405,10 +388,7 @@ impl Core {
 
     async fn mint_area_id(&self) -> Result<AreaId> {
         for _ in 0..ID_ALLOC_ATTEMPTS {
-            let id = AreaId {
-                origin: self.origin.clone(),
-                inner: random_inner(),
-            };
+            let id = AreaId::new(self.origin.clone(), random_inner());
             if !self.db.contains_area(&id).await? {
                 return Ok(id);
             }

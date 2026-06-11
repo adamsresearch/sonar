@@ -9,7 +9,7 @@ use std::path::Path;
 
 use jiff::Timestamp;
 
-use sonar_common::{Area, AreaId, OriginId, Sonar, SonarId, SonarOpenSubstate, SonarState};
+use sonar_common::{Area, AreaId, OriginId, Sonar, SonarId, SonarState};
 
 use crate::db::Database;
 use crate::upstream::Snapshot;
@@ -21,18 +21,12 @@ pub(crate) fn oid(s: &str) -> OriginId {
 
 /// A `SonarId` in `origin` with local number `n`.
 pub(crate) fn sid(origin: &str, n: u64) -> SonarId {
-    SonarId {
-        origin: oid(origin),
-        inner: n,
-    }
+    SonarId::new(oid(origin), n)
 }
 
 /// An `AreaId` in `origin` with local number `n`.
 pub(crate) fn aid(origin: &str, n: u64) -> AreaId {
-    AreaId {
-        origin: oid(origin),
-        inner: n,
-    }
+    AreaId::new(oid(origin), n)
 }
 
 /// A fixed `Timestamp` `secs` after the Unix epoch (deterministic, no clock).
@@ -66,144 +60,63 @@ pub(crate) fn area_id_set(areas: &[Area]) -> HashSet<AreaId> {
     areas.iter().map(|a| a.id().clone()).collect()
 }
 
-/// Builder for `Sonar` test values. Defaults: empty title/description, no
-/// parent, no dates, `Open(Inactive)`, timestamps at the epoch.
+/// Builder for `Sonar` test values: a thin `&str`-friendly veneer over
+/// `Sonar::new` + `with_*`, anchored at the epoch (deterministic, no clock).
 #[derive(Clone)]
-pub(crate) struct SonarBuilder {
-    id: SonarId,
-    area: AreaId,
-    parent: Option<SonarId>,
-    title: String,
-    description: String,
-    created_on: Timestamp,
-    updated_on: Timestamp,
-    show_on: Option<Timestamp>,
-    do_on: Option<Timestamp>,
-    due_on: Option<Timestamp>,
-    state: SonarState,
-}
+pub(crate) struct SonarBuilder(Sonar);
 
 impl SonarBuilder {
     pub(crate) fn new(id: SonarId, area: AreaId) -> Self {
-        Self {
-            id,
-            area,
-            parent: None,
-            title: String::new(),
-            description: String::new(),
-            created_on: ts(0),
-            updated_on: ts(0),
-            show_on: None,
-            do_on: None,
-            due_on: None,
-            state: SonarState::Open(SonarOpenSubstate::Inactive),
-        }
+        Self(Sonar::new(id, area, String::new(), ts(0)))
     }
 
-    pub(crate) fn title(mut self, t: &str) -> Self {
-        self.title = t.into();
-        self
+    pub(crate) fn title(self, t: &str) -> Self {
+        Self(self.0.with_title(t.into()))
     }
 
-    pub(crate) fn description(mut self, d: &str) -> Self {
-        self.description = d.into();
-        self
+    pub(crate) fn parent(self, p: SonarId) -> Self {
+        Self(self.0.with_parent(Some(p)))
     }
 
-    pub(crate) fn parent(mut self, p: SonarId) -> Self {
-        self.parent = Some(p);
-        self
+    pub(crate) fn state(self, s: SonarState) -> Self {
+        Self(self.0.with_state(s))
     }
 
-    pub(crate) fn state(mut self, s: SonarState) -> Self {
-        self.state = s;
-        self
+    pub(crate) fn show(self, t: Timestamp) -> Self {
+        Self(self.0.with_show_on(Some(t)))
     }
 
-    pub(crate) fn show(mut self, t: Timestamp) -> Self {
-        self.show_on = Some(t);
-        self
-    }
-
-    pub(crate) fn doo(mut self, t: Timestamp) -> Self {
-        self.do_on = Some(t);
-        self
-    }
-
-    pub(crate) fn due(mut self, t: Timestamp) -> Self {
-        self.due_on = Some(t);
-        self
-    }
-
-    pub(crate) fn updated(mut self, t: Timestamp) -> Self {
-        self.updated_on = t;
-        self
+    pub(crate) fn updated(self, t: Timestamp) -> Self {
+        Self(self.0.with_updated_on(t))
     }
 
     pub(crate) fn build(self) -> Sonar {
-        Sonar::new(
-            self.id,
-            self.area,
-            self.parent,
-            self.title,
-            self.description,
-            self.created_on,
-            self.updated_on,
-            self.show_on,
-            self.do_on,
-            self.due_on,
-            self.state,
-            Vec::new(),
-        )
+        self.0
     }
 }
 
 /// Builder for `Area` test values.
 #[derive(Clone)]
-pub(crate) struct AreaBuilder {
-    id: AreaId,
-    parent: Option<AreaId>,
-    name: String,
-    created_on: Timestamp,
-    updated_on: Timestamp,
-    archived_on: Option<Timestamp>,
-}
+pub(crate) struct AreaBuilder(Area);
 
 impl AreaBuilder {
     pub(crate) fn new(id: AreaId) -> Self {
-        Self {
-            id,
-            parent: None,
-            name: String::new(),
-            created_on: ts(0),
-            updated_on: ts(0),
-            archived_on: None,
-        }
+        Self(Area::new(id, String::new(), ts(0)))
     }
 
-    pub(crate) fn name(mut self, n: &str) -> Self {
-        self.name = n.into();
-        self
+    pub(crate) fn name(self, n: &str) -> Self {
+        Self(self.0.with_name(n.into()))
     }
 
-    pub(crate) fn parent(mut self, p: AreaId) -> Self {
-        self.parent = Some(p);
-        self
+    pub(crate) fn parent(self, p: AreaId) -> Self {
+        Self(self.0.with_parent(Some(p)))
     }
 
-    pub(crate) fn archived(mut self, t: Timestamp) -> Self {
-        self.archived_on = Some(t);
-        self
+    pub(crate) fn archived(self, t: Timestamp) -> Self {
+        Self(self.0.with_archived_on(Some(t)))
     }
 
     pub(crate) fn build(self) -> Area {
-        Area::new(
-            self.id,
-            self.parent,
-            self.name,
-            self.created_on,
-            self.updated_on,
-            self.archived_on,
-        )
+        self.0
     }
 }

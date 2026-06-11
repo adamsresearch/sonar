@@ -13,14 +13,20 @@
 //!   process. All "real algorithm" topology tests use this.
 
 use std::sync::Arc;
+#[cfg(test)]
 use std::sync::Mutex;
+#[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use jiff::Timestamp;
+use sonar_common::http::ApiClient;
+#[cfg(test)]
 use tokio::sync::Mutex as AsyncMutex;
 
-use crate::core::{Core, Edit, EditOutcome, Origin};
+#[cfg(test)]
+use crate::core::Core;
+use crate::core::{Edit, EditOutcome, Origin};
 use crate::error::{Error, Result};
 use crate::upstream::Snapshot;
 
@@ -62,28 +68,13 @@ impl<T: Transport + ?Sized> Transport for Arc<T> {
 
 /// Real HTTP requests to the upstream's `UpstreamServer`.
 pub(crate) struct HttpTransport {
-    client: reqwest::Client,
-    base_url: String,
-    api_key: Option<String>,
+    api: ApiClient,
 }
 
 impl HttpTransport {
     pub(crate) fn new(base_url: String, api_key: Option<String>) -> Self {
         Self {
-            client: reqwest::Client::new(),
-            base_url: base_url.trim_end_matches('/').to_string(),
-            api_key,
-        }
-    }
-
-    fn url(&self, path: &str) -> String {
-        format!("{}{}", self.base_url, path)
-    }
-
-    fn authenticate(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        match &self.api_key {
-            Some(api_key) => request.bearer_auth(api_key),
-            None => request,
+            api: ApiClient::new(base_url, api_key),
         }
     }
 }
@@ -91,43 +82,37 @@ impl HttpTransport {
 #[async_trait]
 impl Transport for HttpTransport {
     async fn snapshot(&self, since: Timestamp) -> Result<Snapshot> {
-        self.authenticate(
-            self.client
-                .get(self.url(&format!("/upstream/v1/snapshot?since={since}"))),
-        )
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await
-        .map_err(Error::Upstream)
+        self.api
+            .get(&format!("/upstream/v1/snapshot?since={since}"))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await
+            .map_err(Error::Upstream)
     }
 
     async fn forward(&self, edit: &Edit) -> Result<EditOutcome> {
-        self.authenticate(
-            self.client
-                .post(self.url("/upstream/v1/forward"))
-                .json(edit),
-        )
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await
-        .map_err(Error::Upstream)
+        self.api
+            .post("/upstream/v1/forward")
+            .json(edit)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await
+            .map_err(Error::Upstream)
     }
 
     async fn discover(&self, cached: bool) -> Result<Vec<Origin>> {
-        self.authenticate(
-            self.client
-                .get(self.url(&format!("/upstream/v1/discover?cached={cached}"))),
-        )
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await
-        .map_err(Error::Upstream)
+        self.api
+            .get(&format!("/upstream/v1/discover?cached={cached}"))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await
+            .map_err(Error::Upstream)
     }
 }
 
@@ -135,19 +120,25 @@ impl Transport for HttpTransport {
 // StubTransport — single-Upstream unit tests
 // ---------------------------------------------------------------------------
 
+/// The canned reply `StubTransport` gives to a forwarded edit.
+#[cfg(test)]
+type ForwardFn = Box<dyn Fn(&Edit) -> Result<EditOutcome> + Send + Sync>;
+
 /// Canned transport for exercising a single `Upstream` in isolation. Holds the
 /// response each method returns and records forwarded edits so tests can assert
 /// on the `Upstream`'s own bookkeeping (dirty flag, caching, TTL). Methods
 /// should honor `up` to simulate a dead link.
+#[cfg(test)]
 pub(crate) struct StubTransport {
     pub snapshot: Mutex<Snapshot>,
     pub origins: Mutex<Vec<Origin>>,
     pub forwarded: Mutex<Vec<Edit>>,
-    pub forward_result: Box<dyn Fn(&Edit) -> Result<EditOutcome> + Send + Sync>,
+    pub forward_result: ForwardFn,
     /// When false, every call should fail (a dead link).
     pub up: AtomicBool,
 }
 
+#[cfg(test)]
 impl StubTransport {
     pub(crate) fn new(
         snapshot: Snapshot,
@@ -181,6 +172,7 @@ impl StubTransport {
     }
 }
 
+#[cfg(test)]
 #[async_trait]
 impl Transport for StubTransport {
     async fn snapshot(&self, _since: Timestamp) -> Result<Snapshot> {
@@ -211,12 +203,14 @@ impl Transport for StubTransport {
 /// be tested without sockets. The link can be cut to simulate a broken
 /// connection; methods should honor `up` and otherwise delegate to the remote
 /// `Core`'s upstream-facing service methods.
+#[cfg(test)]
 #[derive(Clone)]
 pub(crate) struct CoreTransport {
     remote: Arc<AsyncMutex<Core>>,
     up: Arc<AtomicBool>,
 }
 
+#[cfg(test)]
 impl CoreTransport {
     pub(crate) fn new(remote: Arc<AsyncMutex<Core>>) -> Self {
         Self {
@@ -243,6 +237,7 @@ impl CoreTransport {
     }
 }
 
+#[cfg(test)]
 #[async_trait]
 impl Transport for CoreTransport {
     async fn snapshot(&self, since: Timestamp) -> Result<Snapshot> {

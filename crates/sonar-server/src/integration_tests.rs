@@ -10,8 +10,6 @@
 //! so the helpers below tick those explicitly, top-down, several times to drive
 //! convergence (worst case is one hop per round; see origin-discovery.md).
 
-#![allow(clippy::await_holding_lock)]
-
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
@@ -307,6 +305,31 @@ async fn broken_link_surfaces_an_error() {
         let core = leaf.lock().await;
         core.refresh(&oid("root")).await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn refresh_all_attempts_every_upstream_despite_a_dead_link() {
+    let a = server("a");
+    let b = server("b");
+    // Upstream order matters: the dead link (a) comes first, so the healthy
+    // one (b) is only reached if refresh_all keeps going past the failure.
+    let (leaf, handles) = server_with("leaf", &[(&a, "a"), (&b, "b")]);
+
+    let s = create(&b, "from-b").await;
+    handles[0].set_connected(false);
+
+    let res = {
+        let core = leaf.lock().await;
+        core.refresh_all().await
+    };
+    assert!(
+        matches!(res, Err(Error::Transport(_))),
+        "the dead link is still reported"
+    );
+    assert!(
+        all_ids(&leaf).await.contains(&s),
+        "the healthy upstream must refresh despite the dead one"
+    );
 }
 
 #[tokio::test]
